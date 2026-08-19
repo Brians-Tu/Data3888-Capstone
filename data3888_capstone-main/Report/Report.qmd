@@ -1,0 +1,2654 @@
+---
+title: "Skin Cancer Survival Calculator"
+subtitle: "Biomed 16"
+author:
+  - Jeslyn Bowman
+  - Morris Dong
+  - Weiqi Fang
+  - Fengyuan Guo
+  - Chunyu Li
+  - Brian Tu
+format:
+  html:
+    code-tools: true
+    code-fold: true
+    fig_caption: yes
+    number_sections: yes
+    embed-resources: true
+    theme: custom.scss
+    css: 
+      - https://use.fontawesome.com/releases/v5.0.6/css/all.css
+    toc: true
+    toc_depth: 5
+    toc_float: true
+execute:
+  echo: true
+  tidy: true
+csl: ieee.csl
+bibliography: references.bib
+---
+
+```{r warning=FALSE, message=FALSE}
+library(TCGAbiolinks)
+library(SummarizedExperiment)
+library(biomaRt)
+library(dplyr)
+library(stringr)
+library(ggplot2)
+library(limma)
+library(survival)
+library(survminer)
+library(sva)
+library(reshape2)
+library(caret)
+library(glmnet)
+library(tibble)
+library(survcomp)
+library(patchwork)
+library(dplyr)
+library(knitr)
+library(kableExtra)
+library(DT)
+
+data <- load("Resources/SKCM.rda")
+clinical_followup <- read.csv("Resources/clinical_followup.csv")
+# Extract clinical data
+clinical <- colData(query2) %>% 
+  as.data.frame() %>%
+  dplyr::select(gender, vital_status, days_to_death, 
+               ajcc_pathologic_stage, age_at_diagnosis)
+# Create proper survival object
+clinical <- clinical %>%
+  mutate(
+    # Calculate survival time in years
+    survival_time = ifelse(vital_status == "Alive", NA, days_to_death / 365),
+    event = ifelse(vital_status == "Dead", 1, 0),
+    
+    # Convert age to years
+    age_diagnosis = age_at_diagnosis / 365
+  ) %>%
+  # Handle missing values
+  mutate(
+    age_diagnosis = ifelse(is.na(age_diagnosis), median(age_diagnosis, na.rm = TRUE), age_diagnosis),
+    ajcc_pathologic_stage = ifelse(is.na(ajcc_pathologic_stage), "Unknown", ajcc_pathologic_stage)
+  )
+clinical <- clinical %>%
+  mutate(patient_barcode = str_sub(rownames(clinical), 1, 12)) %>%
+  mutate(full_barcode = rownames(clinical))
+# First, select the most recent follow-up entry for each patient
+followup_latest <- clinical_followup %>%
+  group_by(bcr_patient_barcode) %>%
+  filter(!is.na(days_to_last_followup)) %>%
+  slice_max(order_by = days_to_last_followup, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  dplyr::select(bcr_patient_barcode, days_to_last_followup)
+clinical<- clinical %>%
+  left_join(followup_latest, by = c("patient_barcode" = "bcr_patient_barcode"))
+clinical <- clinical %>%
+  column_to_rownames("full_barcode")
+clinical <- clinical %>%
+  mutate(
+    days_to_death = ifelse(vital_status == "Alive", days_to_last_followup, days_to_death),
+    survival_time = ifelse(vital_status == "Alive", days_to_last_followup / 365, survival_time)
+  )
+clinical <- clinical%>%
+  dplyr::select(-patient_barcode, -days_to_last_followup, -age_at_diagnosis, -vital_status)
+clinical <- clinical %>%
+  filter(!is.na(survival_time))
+clinical <- clinical %>%
+  filter(survival_time > 0)
+fpkm <- assay(query2, "fpkm_uq_unstrand")
+log_expr <- log2(fpkm + 1)
+
+ids <- as.character(colData(query2)$barcode)
+batch <- sapply(strsplit(ids, "-"), function(x) {
+  if (length(x) >= 6) return(x[6]) else return(NA)
+})
+gene_var <- apply(log_expr, 1, var)
+log_expr_filtered <- log_expr[gene_var > 0, ]
+```
+
+# Executive Summary
+
+This study aims to develop accurate prediction models integrating multidisciplinary methods to assess the survival risk of melanoma patients. Based on the TCGA-SKCM dataset, we collected clinical information, gene expression profiles, and survival outcomes of 433 patients. After missing value imputation, logarithmic transformation, standardisation, and batch effect correction, principal component analysis and visualisation exploration were performed on the data, and key gene features were screened out using Least Absolute Shrinkage and Selection Operator (LASSO) regression. 
+
+We then compared the performance of three models using five-fold cross-validation: a model based solely on clinical features, a filtered-gene model, and a full-feature model. Evaluation metrics included the concordance index (C-index), standard error (SE), one-year survival AUC, and calibration slope. The gene-screening model emerged as the best-performing model, achieving a C-index of approximately 73%.
+
+Finally, we deployed the model as an interactive Shiny application that allows users to input clinical and genetic data to generate personalised survival curves, five-year survival probabilities, risk scores, and tailored recommendations—offering intuitive and practical decision support for clinicians.
+
+# Background
+::: {.custom-heading}
+## Aim
+:::
+
+This study aims to develop an accurate risk prediction model for melanoma by integrating gene expression data with clinical features. By combining these data sources, the model seeks to improve individualised risk stratification and support clinicians in making more personalised treatment decisions.
+
+::: {.custom-heading}
+## Clinical Problem
+:::
+
+Melanoma is a highly lethal skin cancer with the third highest incidence in Australia, posing a significant public health burden. Existing survival prediction tools mostly rely on traditional clinical features (such as age, gender, and tumor stage), which are difficult to capture the potential biological differences between patients and have a low level of individualised prediction. Given that the prognosis of melanoma varies significantly among different individuals, there is an urgent need for an accurate risk prediction model that can integrate molecular information and clinical data to improve the accuracy of risk stratification and assist doctors in developing more personalised treatment plans.
+
+::: {.custom-heading}
+## Multidisciplinary Context
+:::
+
+This study combines the multidisciplinary advantages of medicine, genomics, statistics, machine learning, and bioinformatics. 
+
+- At the medical level, we use patients' clinical data (such as age, gender, and cancer stage) to build a basic feature framework; 
+- In the field of genomics, ee use high-throughput gene expression data to identify molecular markers associated with survival and to uncover the underlying biological mechanisms of tumors.
+- In the field of statistics and machine learning, we used LASSO regularisation to screen features and build a Cox proportional risk model for risk modeling and assessment; 
+- In bioinformatics, we rely on TCGA-SKCM public data sets and related analysis platforms to achieve data preprocessing, batch effect correction, and model verification. 
+
+This multidisciplinary integration approach enhances the scientificity and stability of the model and provides a solid technical foundation for achieving more clinically valuable survival risk assessment.
+
+# Methodology
+This section outlines the methods and procedures used to complete the project. A schematic overview of the methodology is provided in @fig-1, which illustrates the key stages of the process. The following subsections expand on each component in detail. All scripts and resources used for the analysis are available in the [GitHub repository](https://github.sydney.edu.au/jbow2146/data3888_capstone).
+
+![Project Schematic](Resources/figure_1.png){fig-cap="Figure 1: Project Schematic" #fig-1}
+
+::: {.custom-heading}
+## Data Collection
+:::
+Clinical, follow-up and gene expression data were obtained from The Cancer Genome Atlas Program (TCGA) using the `TCGAbiolinks` R package [@Colaprico2016; @Silva2016; @Mounir2019]. This dataset includes variables such as gender, age at diagnosis, AJCC pathologic stage, and survival outcomes.
+
+::: {.custom-heading}
+## Data Preprocessing
+:::
+The study utilised gene expression data, measured in FPKM units, a normalised measure of gene expression that accounts for both the length of the gene and the total number of sequencing reads, alongside clinical follow-up information for patients diagnosed with skin cutaneous melanoma (SKCM). Clinical variables included gender, vital status, days to death, pathological stage according to AJCC criteria [@MelanomaFocusStaging], and age at diagnosis.
+
+To ensure accurate survival analysis, survival time was calculated in years. For deceased patients, survival time corresponded to the time until death, while for living patients, the last follow-up time was used to estimate survival duration. There were two strategies to deal with missing values:
+
+1. Single Imputation: Missing values in age at diagnosis were imputed with the median age, and missing pathological stages were categorised as "Unknown." 
+2. Multiple Imputation by Chained Equations (MICE): Utilising the MICE R package [@vanbuuren2023mice] to generate five imputed datasets and pool results via Rubin’s rules.
+
+Patient identifiers were carefully aligned between the gene expression dataset and clinical records to enable precise integration.
+
+Gene expression values were transformed using a log2 scale after adding a small constant to avoid logarithm of zero. Genes with no variance across samples were filtered out to remove uninformative features. Please see [Appendix D](#sec-data-preprocessing) for the data preprocessing code.
+
+::: {.custom-heading}
+## Exploratory Data Analysis
+:::
+
+### Distribution
+
+@fig-survival-age presents a comprehensive exploratory analysis of cancer patient data, highlighting survival outcomes and age distributions across AJCC pathologic stages. In plot A the boxplots illustrate survival in years by cancer stage. Early stages generally show higher median survival rates and fewer extreme outliers, while advanced stages are associated with lower survival and greater variability. Notably, Stage IIA exhibits a wide spread in survival, indicating heterogeneity within this group. 
+
+The histogram, in plot B, shows the overall age distribution, which is approximately unimodal and skewed slightly right, with most patients diagnosed between ages 50 and 80. 
+
+Finally, plot C explores the age distribution at diagnosis by cancer stage. It reveals a trend where patients with more advanced stages tend to be older on average, although substantial overlap exists. The "Unknown" category spans a broad range in both survival and age, suggesting data gaps or variability in diagnosis and recording.
+
+### Batch Correction and Principle Component Analysis (PCA)
+
+@fig-pca illustrates the impact of batch correction on PCA of the skin cancer gene expression data. The top three plots show the data before batch correction, with samples coloured by cancer stage and shaped by gender. Notably, there is clustering and sepatation along the principal components, suggestion potential batch effects. This is particularly evident in the PC1 vs PC2 and PC2 vs PC3 plots, where samples do not appear to group primarily by biological characteristics such as stage or gender, indicating non-biological variability.
+
+The bottom three plots depict the same data after batch correction. Here, the overall spread of the data remains, but the clustering is reduced, and the distribution of points appears more uniform and less structured by batch-like patterns. The variance explained by each principal component also changes slightly, reflecting the removal of unwanted variation. Overall, the corrected PCA plots suggest improved data harmonisation across samples, allowing more reliable interpretation of true biological signals.
+
+::: {.custom-heading}
+## Feature Selection
+:::
+Genomic data poses a challenge due to its high dimensionality, over 20,000 genes but only 433 patients—making traditional statistical methods prone to overfitting and poor generalisation.
+
+To address this, we used LASSO regularisation, which adds a penalty on the absolute values of coefficients. This shrinks some to zero, reducing overfitting and enabling automatic feature selection, crucial in identifying prognostic genes.
+
+We selected the optimal regularisation strength via cross-validation, choosing the lambda that minimised cross-validation partial likelihood to balance model complexity and accuracy.
+
+LASSO reduced the gene set to 16 key features (see @fig-features, plot A), each linked to distinct biological functions, suggesting the model captures diverse aspects of melanoma biology rather than redundant signals. The impacts of these genes will be explained in the [Discussion](#sec-discussion).
+
+
+```{r warning=FALSE, message=FALSE, results='hide'}
+
+# ComBat 
+modcombat <- model.matrix(~1, data = data.frame(batch = batch))
+combat_expr <- ComBat(dat = as.matrix(log_expr_filtered),
+                      batch = batch,
+                      mod = modcombat,
+                      par.prior = TRUE,
+                      prior.plots = FALSE)
+
+# Filter to ensure the samples match between clinical and gene expression data
+clinical$gender <- as.factor(clinical$gender)
+clinical$ajcc_pathologic_stage <- as.factor(clinical$ajcc_pathologic_stage)
+
+gene_expr <- combat_expr
+
+# Prepare the expression matrix and survival data
+common_samples <- intersect(rownames(clinical), colnames(gene_expr))
+
+# Subset both datasets to those common samples
+X <- t(gene_expr[, common_samples]) 
+
+# Remove genes with near-zero variance 
+X <- X[, apply(X, 2, sd, na.rm = TRUE) > 1e-5]
+
+# Create the survival object
+y <- Surv(clinical$survival_time, clinical$event)
+
+# Fit LASSO Cox model using cross-validation to choose lambda
+set.seed(123) 
+cv_fit <- cv.glmnet(X, y, family = "cox", alpha = 1)
+
+# Extract coefficients at the best lambda
+lasso_coef <- coef(cv_fit, s = "lambda.min")
+selected_genes <- rownames(lasso_coef)[as.vector(lasso_coef) != 0]
+
+# Subset gene expression matrix by selected genes
+selected_expr <- gene_expr[selected_genes, , drop = FALSE] 
+
+# Transpose to get patients x genes (for merging)
+selected_expr_t <- t(selected_expr)
+
+# Ensure rownames match clinical data
+common_patients <- intersect(rownames(clinical), rownames(selected_expr_t))
+
+# Subset both datasets to the common patients
+clinical_subset <- clinical[common_patients, , drop = FALSE]
+expr_subset <- selected_expr_t[common_patients, , drop = FALSE]
+
+# Combine into one data frame
+cox_data <- cbind(clinical_subset, expr_subset)
+cox_data <- cox_data %>%
+  dplyr::select(-days_to_death)
+
+# Extract coefficients at lambda.min
+coef_df <- as.data.frame(as.matrix(coef(cv_fit, s = "lambda.min")))
+coef_df$feature <- rownames(coef_df)
+colnames(coef_df)[1] <- "coefficient"
+
+# Filter non-zero coefficients
+nonzero_coef <- coef_df %>%
+  filter(coefficient != 0)
+
+# Filter gene features (Ensembl IDs)
+nonzero_genes <- nonzero_coef %>%
+  filter(str_detect(feature, "^ENSG"))
+
+# Remove version suffix from Ensembl IDs
+nonzero_genes <- nonzero_genes %>%
+  mutate(feature = str_trim(feature)) %>%
+  mutate(feature_clean = str_replace(feature, "\\..*$", ""))
+
+# Connect to Ensembl database
+ensembl <- useEnsembl(biomart = "genes", dataset = "hsapiens_gene_ensembl")
+
+# Extract unique cleaned Ensembl IDs
+ensembl_ids_clean <- unique(nonzero_genes$feature_clean)
+
+# Query biomaRt for gene symbols
+gene_map <- getBM(
+  attributes = c("ensembl_gene_id", "hgnc_symbol"),
+  filters = "ensembl_gene_id",
+  values = ensembl_ids_clean,
+  mart = ensembl
+) %>%
+  rename(ensembl_id = ensembl_gene_id,
+         gene_symbol = hgnc_symbol)
+
+# Join gene symbols back to nonzero_genes by cleaned feature
+if(nrow(gene_map) == 0){
+  nonzero_genes$gene_symbol <- NA_character_
+} else {
+  nonzero_genes <- nonzero_genes %>%
+    left_join(gene_map, by = c("feature_clean" = "ensembl_id"))
+}
+
+# Create plot label
+nonzero_genes <- nonzero_genes %>%
+  mutate(plot_label = ifelse(is.na(gene_symbol) | gene_symbol == "", feature, gene_symbol))
+
+# Plot top genes by absolute coefficient
+top_genes <- nonzero_genes %>%
+  arrange(desc(abs(coefficient))) %>%
+  head(20)  
+
+top_genes_plot <- ggplot(top_genes, aes(x = reorder(plot_label, coefficient), y = coefficient, fill = coefficient > 0)) +
+  geom_bar(stat = "identity") +
+  scale_fill_manual(values = c("green", "red"),
+                    labels = c("Protective", "Risk"),
+                    name = "Effect") +
+  coord_flip() +
+  labs(title = "Top Genes by Importance",
+       x = "Gene",
+       y = "Coefficient") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r}
+# Convert categorical variables to dummy variables
+gender_dummies <- model.matrix(~ gender - 1, data = cox_data)
+ajcc_stage_dummies <- model.matrix(~ ajcc_pathologic_stage - 1, data = cox_data)
+
+# Combine the dummy variables with the numeric gene expression data
+x <- cbind(cox_data[, -c(4, 5, 1, 2, 3)], gender_dummies, ajcc_stage_dummies)
+x <- as.matrix(x)
+
+# Ensure survival data is in the correct format
+y <- Surv(cox_data$survival_time, cox_data$event)
+
+# Fit the Cox model with the glmnet
+cv_fit <- cv.glmnet(x, y, family = "cox")
+lambda_min <- cv_fit$lambda.min
+cox_summary <- summary(cv_fit)
+
+# Get the linear predictors for each observation (risk scores)
+risk_scores <- predict(cv_fit, s = lambda_min, newx = x, type = "link")
+
+# Calculate concordance index
+c_index <- concordance.index(x = risk_scores,
+                             surv.time = cox_data$survival_time,
+                             surv.event = cox_data$event,
+                             method = "noether")
+
+# Extract non-zero coefficients at lambda.min
+coef_df <- as.data.frame(as.matrix(coef(cv_fit, s = "lambda.min")))
+coef_df$feature <- rownames(coef_df)
+colnames(coef_df)[1] <- "coefficient"
+
+# Filter non-zero coefficients
+nonzero_coef <- coef_df %>%
+  filter(coefficient != 0)
+
+# Filter clinical features
+all_clinical <- nonzero_coef %>%
+  filter(!str_detect(feature, "^ENSG"))
+all_clinical <- all_clinical %>%
+  mutate(feature = case_when(
+    str_starts(feature, "ajcc_pathologic_stage") ~ str_remove(feature, "ajcc_pathologic_stage"),
+    feature == "age_diagnosis" ~ "Age at Diagnosis",
+    TRUE ~ feature 
+  ),
+  feature = str_trim(feature))
+
+# Plot top clinical features
+clinical_features_plot <- ggplot(all_clinical, aes(x = reorder(feature, coefficient), y = coefficient, fill = coefficient >= 0)) +
+  geom_bar(stat = "identity") + 
+  scale_fill_manual(values = c("green", "red"),
+                  labels = c("Protective", "Risk"),
+                  name = "Effect") +
+  coord_flip() +
+  labs(title = "Clinical Feature Importance",
+       x = "Feature",
+       y = "Coefficient") +
+  theme_minimal()
+```
+
+```{r fig-features, fig.cap="Plot A: Coefficients of the Most Important Genes, Plot B: Coefficients of the Most Important Clinical Demographics", fig.width=16}
+features_plot <- top_genes_plot + clinical_features_plot + plot_layout(ncol = 2) + plot_annotation(tag_levels = 'A')
+features_plot
+```
+
+
+::: {.custom-heading}
+## Model Construction
+:::
+
+To construct a robust survival prediction model, we implemented a multistep pipeline that integrates clinical and high-dimensional genomic data using a regularised Cox proportional hazards model, a semi-parametric regression method that estimates the effect of covariates on the hazard of an event occurring over time without assuming a specific baseline hazard function. This approach allows flexible modeling of survival data by relating covariates multiplicatively to the hazard rate [@abd2021methods]. The overall aim was to evaluate the predictive performance of different feature combinations and identify the most clinically useful model.
+
+### Model Variants
+Three models were constructed and evaluated:
+
+1.	Clinical-Only Model: included only demographic and clinical covariates (age, gender, stage).
+2.	Filtered Gene Model: used only the 16 gene features selected through LASSO.
+3.	All Features Model: combined both clinical and filtered gene features.
+
+Each model was trained using a Cox proportional hazards framework. Model fitting was performed separately on each using an example patient, and pooled estimates were used for performance evaluation. Please see [Appendix E](#sec-model-training) for the model construction code.
+
+::: {.custom-heading}
+## Model Evaluation
+:::
+Our evaluation framework employed several approaches to assess model performance and clinical utility. The C-index was our primary metric, which quantified the model's ability to correctly rank patient pairs by survival risk. This index indicates that the patient who died earlier had a higher predicted risk score among two patients. Achieving an index of 0.73 means that our model is highly accurate.
+
+We implemented a rigorous cross-validation procedure to assess the model generalisability, randomly partitioning the data into training and validation subsets multiple times. This approach ensured that performance assessments reflected true predictive power rather than exploiting random variation in our specific dataset.
+
+Risk stratification analysis assessed the model's ability to identify clinically meaningful subgroups of patients. We calculated individual risk scores divided patients into 3 quantiles and then saw whether these groups exhibited significantly different survival outcomes by Kaplan-Meier analysis.
+
+The model calibration was assessed by comparing the predicted with observed survival probabilities at different risk levels and time points. Good calibration ensures the predicted probabilities accurately reflect the true likelihood of survival, supporting clinical utility for absolute risk assessment and patient counseling. As shown in @tbl-cox-models, the filtered gene model outperformed both the clinical-only and all-features models across most performance metrics, including C-index and calibration slope. Both the clinical-only and all-features models utilised MICE to impute missing values.
+
+```{r tbl-cox-models, tbl.cap="Performance Comparison of Cox Regression Models", warning=FALSE}
+
+load("Resources/cox_models_comparison.RData")
+
+# Create the comparison table
+comparison_table <- data.frame(
+  MODEL = c("Clinical-Only", "Filtered Genes", "All Features"),
+  `C-index` = c(
+    round(clinical_results$c_index, 4),
+    round(filtered_results$c_index, 4),
+    round(all_features_results$c_index, 4)
+  ),
+  `SE C-index` = c(
+    round(clinical_results$se_c_index, 4),
+    round(filtered_results$se_c_index, 4),
+    round(all_features_results$se_c_index, 4)
+  ),
+  `Number of Selected Genes` = c(
+    clinical_results$n_genes,
+    filtered_results$n_genes,
+    all_features_results$n_genes
+  ),
+  `AUC (1-year)` = c(
+    round(clinical_results$auc_1yr, 4),
+    round(filtered_results$auc_1yr, 4),
+    round(all_features_results$auc_1yr, 4)
+  ),
+  `Calibration Slope` = c(
+    round(clinical_results$cal_slope, 4),
+    round(filtered_results$cal_slope, 4),
+    round(all_features_results$cal_slope, 4)
+  ),
+  check.names = FALSE
+)
+
+# Display the table with formatting
+kable(comparison_table, 
+      caption = "Performance Comparison of Cox Regression Models",
+      id = "tbl-cox-models",
+      align = c("l", "c", "c", "c", "c", "c"),
+      row.names = FALSE) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+                full_width = FALSE,
+                position = "center") %>%
+  row_spec(0, bold = TRUE, background = "#f4a261") %>%
+  row_spec(2, bold = TRUE, background = "#ffd6a5") %>%
+  column_spec(1, bold = TRUE, width = "2cm") %>%
+  column_spec(2:6, width = "2cm") %>%
+  add_header_above(c(" " = 1, "Performance Metrics" = 5), 
+                   background = "#e76f51", color = "black", bold = TRUE)
+
+
+```
+
+# Results
+
+::: {.custom-heading}
+## Performance
+:::
+Since the filtered genes model outperformed alternative models in both predictive accuracy and calibration, it was selected for detailed evaluation and reporting.
+
+Our model demonstrated strong performance across multiple evaluation metrics. It achieved a C-index of 0.728, indicating robust discriminative power exceeding typical benchmarks for prognostic models, and supporting its clinical relevance.
+
+Calibration was also strong, with a slope of 0.95, showing close alignment between predicted and observed survival probabilities. This reinforces the model’s utility for absolute risk assessment and patient counseling.
+
+Risk stratification analysis revealed significant survival differences across tertiles of predicted risk scores. Kaplan-Meier curves showed clear and consistent separation between groups, with minimal crossover throughout the follow-up period.
+
+Cross-validation confirmed the model’s stability and generalisability, with C-indices ranging from 0.68 to 0.76 across folds, suggesting it captures reproducible biological signals rather than dataset-specific variation.
+
+Traditional prognostic factors like cancer stage and age remained significant in the model, supporting its biological plausibility. The addition of genomic features further enhanced predictive power beyond clinical variables alone.
+
+Model performance is visualised in @fig-model-performance. The overall survival curve shows prolonged median survival beyond the follow-up period. The risk score distribution plot demonstrates well-defined tertile boundaries. Most importantly, survival curves stratified by risk group show excellent and sustained separation, highlighting the model’s ability to identify clinically meaningful differences in prognosis.
+
+```{r fig-model-performance, fig.cap="Plot A: Overall Survival Curve of Training Cohort, Plot B: Risk Score Distribution of Training Cohort, Plot C: Survival Curves by Risk Group of Training Cohort", fig.width=16, fig.height=20, warning=FALSE}
+load("Resources/cox_trials.RData")
+
+risk_cutoffs <- quantile(cox_data$linear_risk, probs = c(0, 0.33, 0.66, 1), na.rm = TRUE)
+
+# Plot 1
+overall_surv <- survfit(Surv(survival_time, event) ~ 1, data = cox_data)
+
+surv_data <- data.frame(
+  time = overall_surv$time,
+  surv = overall_surv$surv,
+  lower = overall_surv$lower,
+  upper = overall_surv$upper
+)
+
+p1 <- ggplot(surv_data, aes(x = time, y = surv)) +
+  geom_line(size = 1.5, color = "#fdce87") +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.2, fill = "#fdce87") +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "#DC143C", size = 1) +
+  labs(
+    title = "Overall Survival Curve",
+    x = "Time (Years)",
+    y = "Survival Probability"
+  ) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    axis.title = element_text(size = 12),
+    axis.text = element_text(size = 10),
+    panel.grid.minor = element_blank()
+  ) +
+  annotate("text", x = max(surv_data$time) * 0.7, y = 0.55, 
+           label = "50% Survival", color = "#DC143C", size = 4, fontface = "bold")
+
+# Plot 2
+p2 <- ggplot(cox_data, aes(x = linear_risk)) +
+  geom_histogram(bins = 25, fill = "#fdce87", color = "white", alpha = 0.8) +
+  geom_vline(xintercept = risk_cutoffs[2], linetype = "dashed", color = "#FF4500", size = 1.2) +
+  geom_vline(xintercept = risk_cutoffs[3], linetype = "dashed", color = "#FF4500", size = 1.2) +
+  labs(
+    title = "Risk Score Distribution",
+    x = "Linear Risk Score",
+    y = "Frequency"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    axis.title = element_text(size = 12),
+    axis.text = element_text(size = 10),
+    panel.grid.minor = element_blank()
+  ) +
+  annotate("text", x = risk_cutoffs[2], y = max(table(cut(cox_data$linear_risk, 25))) * 0.8,
+           label = "Low Risk\nThreshold", color = "#FF4500", size = 3.5, fontface = "bold", hjust = 1.1) +
+  annotate("text", x = risk_cutoffs[3], y = max(table(cut(cox_data$linear_risk, 25))) * 0.8,
+           label = "High Risk\nThreshold", color = "#FF4500", size = 3.5, fontface = "bold", hjust = -0.1)
+
+
+# Plot 4
+cox_data_with_groups <- cox_data %>%
+  mutate(risk_group = case_when(
+    linear_risk <= risk_cutoffs[2] ~ "Low Risk",
+    linear_risk <= risk_cutoffs[3] ~ "Medium Risk",
+    TRUE ~ "High Risk"
+  ))
+surv_by_risk <- survfit(Surv(survival_time, event) ~ risk_group, data = cox_data_with_groups)
+group_names <- names(surv_by_risk$strata)
+
+surv_risk_data <- data.frame()
+for(i in 1:length(surv_by_risk$strata)) {
+  if(i == 1) {
+    start_idx <- 1
+  } else {
+    start_idx <- sum(surv_by_risk$strata[1:(i-1)]) + 1
+  }
+  end_idx <- sum(surv_by_risk$strata[1:i])
+  
+  group_name <- sub("risk_group=", "", names(surv_by_risk$strata)[i])
+  
+  temp_data <- data.frame(
+    time = surv_by_risk$time[start_idx:end_idx],
+    surv = surv_by_risk$surv[start_idx:end_idx],
+    group = group_name
+  )
+  surv_risk_data <- rbind(surv_risk_data, temp_data)
+}
+p4 <- ggplot(surv_risk_data, aes(x = time, y = surv, color = group)) +
+  geom_line(size = 1.2) +
+  scale_color_manual(values = c("High Risk" = "#DC143C", 
+                                "Medium Risk" = "#FF8C00", 
+                                "Low Risk" = "#32CD32")) +
+  labs(
+    title = "Survival Curves by Risk Group",
+    x = "Time (Years)",
+    y = "Survival Probability",
+    color = "Risk Group"
+  ) +
+  scale_y_continuous(limits = c(0, 1)) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    axis.title = element_text(size = 12),
+    axis.text = element_text(size = 10),
+    legend.position = "right",
+    panel.grid.minor = element_blank()
+  )
+
+
+# Combine
+final_plot <- ((p1 | p2) /  p4) + plot_annotation(tag_levels = 'A')
+
+print(final_plot)
+```
+
+
+::: {.custom-heading}
+## Shiny App Development
+:::
+
+To facilitate intuitive exploration of our machine learning results, we developed an interactive Shiny app. While the app was not deployed online, it runs locally and allows users to examine model predictions, feature importance, and the effects of preprocessing steps. The app was designed with accessibility in mind, offering a clean layout and responsive visualisations.
+
+@fig-shiny displays screenshots from our Shiny app. The interface presents four key components of the Shiny app:
+
+- About Page outlining the project and user guidance;
+- Calculator allowing users to input values and generate model predictions;
+- Model Explanation displaying feature importance, coefficients and PCA plots;
+- Dataset Explorer for interactive viewing of the input data.
+
+Though not deployed, the app functions as a proof-of-concept, demonstrating how statistical results can be translated into a user-friendly tool. This bridges the gap between technical analysis and end-user engagement, aligning with interdisciplinary goals of accessible data-driven tools. An important advantage of the app is its potential to help clinicians or researchers explore individual risk profiles and outcomes interactively, making complex predictive models more interpretable and actionable. Please see [Appendix C](#sec-shiny-pictures) for more clear screenshots of the app, and [Appendix F](#sec-shiny-code) for the shiny app code.
+
+![Shiny App](Resources/shiny.png){fig-cap="Figure 4: Overview of Shiny App" #fig-shiny}
+
+# Discussion {#sec-discussion}
+
+
+::: {.custom-heading}
+## Limitations
+:::
+
+Despite encouraging results, this study has several notable limitations that must be addressed.
+
+### Lack of external validation data to assess model generalisability
+The prognostic model was developed and validated solely using the internal TCGA-SKCM dataset. While it performs well on the training cohort, prognostic models often show overly optimistic results on internal data and may not achieve the same effectiveness in different populations. As such, it remains unclear whether this risk model retains predictive power for melanoma patients outside of the TCGA cohort. 
+
+### Limited biological interpretability of the current model
+Although the model statistically identifies FOXM1 and RABIF as significant survival predictors, it does not reveal the underlying biological mechanisms linking these genes to patient prognosis. The model highlights correlation rather than causation. Without mechanistic insights, clinicians and researchers are unable to fully understand how these biomarkers could be integrated into treatment plans, or what specific aspects of melanoma pathology they reflect. Further biological research is needed to bridge this gap [@wang2015foxm1].
+
+### Absence of real-world clinical application
+Since the model has not been integrated into actual clinical decision-making processes, its impact on treatment planning remains uncertain. Until prospective studies are conducted to assess its performance in clinical workflows, its utility remains theoretical. Moreover, the TCGA cohort may not fully represent the broader melanoma patient population, for example, ethnic minorities or late-stage patients undergoing aggressive therapies, which could limit the generalisability of our findings.
+
+::: {.custom-heading}
+## Future Work
+:::
+
+To further improve this study and address its limitations, we plan to undertake several follow-up efforts.
+
+### External validation of the prognostic model
+This involves testing the FOXM1-RABIF-based Cox model on independent melanoma cohorts beyond the TCGA dataset. For example, gene expression and survival data from other sources (such as the GEO database) could be used to examine whether the same two-gene signature consistently predicts patient outcomes [@song2022characterization]. External validation will help determine whether the risk stratification holds across multiple institutions and populations.
+
+### Functional and mechanistic validation of the identified genes
+Although existing studies provide preliminary support, for instance, silencing FOXM1 inhibits melanoma growth [@miyashita2015foxm1], and RABIF knockdown reduces melanoma cell invasiveness [@song2022characterization], experiments are needed to confirm these findings and explore their biological mechanisms in our context. Laboratory investigations could examine how FOXM1 and RABIF expression levels influence melanoma cell proliferation, metastasis, and treatment response. Studying their roles in key pathways (e.g., FOXM1's role in cell cycle regulation) could help explain why these genes are associated with patient survival. Such biological validation would also help assess their potential as therapeutic targets, FOXM1 is already being explored as a drug target in various cancers [@halasi2013targeting].
+
+
+### Integration of additional clinical and molecular variables to enhance the model
+The current model could be expanded into a more comprehensive prognostic nomogram. Incorporating clinicopathological factors (e.g., age, tumor stage, ulceration status, or serum lactate dehydrogenase levels) may improve the accuracy of risk stratification. Likewise, including immune-related or genetic features could be beneficial: given melanoma’s responsiveness to immunotherapy, integrating indicators such as immune infiltration levels or immune checkpoint expression could refine predictions of patient prognosis and treatment benefit [@song2022characterization].
+
+### Advancing the model toward clinical application is critical
+This will involve collaborating with clinical teams to design a study in which newly diagnosed melanoma patients have their FOXM1 and RABIF tumor expression levels assessed (via RNA sequencing or immunohistochemistry) and are followed to evaluate the model’s predictive accuracy. The study could also determine whether model-based risk stratification improves patient management. For example, by recommending intensified adjuvant therapy for high-risk individuals. Additionally, practical considerations must be addressed: developing a standardized, cost-effective assay for FOXM1/RABIF expression suitable for pathology labs, and creating a clinician-friendly software tool (e.g., an improved Shiny app) for inputting patient data and receiving risk scores. By pursuing these future directions, external validation, functional studies, model expansion, and clinical trials, we aim to transform the FOXM1- and RABIF-based prognostic model from a research concept into a reliable clinical tool to benefit melanoma patients.
+
+
+# Conclusion
+
+We developed a LASSO-penalized Cox proportional hazards model based on the TCGA-SKCM melanoma dataset, integrating clinical features with high-dimensional gene expression data to predict patient survival. The final optimized model identified two genes, FOXM1 and RABIF, as the major contributors to risk prediction, highlighting them as key biomarkers significantly associated with melanoma outcomes.
+
+Our LASSO-Cox model showed promising performance for prognostic assessment in the TCGA cohort. During internal validation, the model clearly stratified high- and low-risk patients (e.g., well-separated Kaplan-Meier curves), suggesting that the combined gene signature effectively predicts survival risk. By integrating molecular markers with clinical data, this approach may improve prognostic accuracy beyond traditional staging systems. Clinically, the model emphasizes FOXM1 and RABIF as promising prognostic biomarkers that could help identify high-risk melanoma patients. FOXM1, in particular, has been proposed as a therapeutic target [@halasi2013targeting], while RABIF, as a novel candidate, expands our understanding of melanoma biology.
+
+In summary, this model serves as a proof of concept that data-driven integration of genomic and clinical information can generate an interpretable prognostic tool for melanoma, in which FOXM1 and RABIF emerge as predictors with potential clinical relevance.
+
+
+# Student Contribution
+
+::: {#tab:weekly_contributions}
+
+
+- Jeslyn Bowman
+  - Morris Dong
+  - Weiqi Fang
+  - Fengyuan Guo
+  - Chunyu Li
+  - Brian Tu
+
+| Member                 | Contribution                                                                                                                                                                                                                                                                                                                                                                            |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Jeslyn – 530481526** | - Found dataset <br> - Literature review <br> - Week 6–12 minutes <br> - Presented Weeks 7, 8, 9, 11, 12 consultations <br> - EDA, PCA (2–4 bins), Batch Correction <br> - Cox model, Predictions, Risk factors <br> - Shiny app & templates <br> - GitHub restructure <br> - Final Q\&A <br> - Report: Data Collection, Preprocessing, EDA, Shiny Dev, Contribution, Appendices, Plots |
+| **Morris – 530695466** | - Loaded TCGA data <br> - Presented Week 5 <br> - KNN (3 bins), Improved RF <br> - Model comparison <br> - Final presentation <br> - Report: References |
+| **John – 530158260**   | - Loaded TCGA data <br> - Presented Weeks 6 & 10 <br> - EDA, PCA, Batch Correction <br> - Model Comparison & Evaluation <br> - Shiny app server & UI <br> - Presentation: Demo and Q\&A <br> - Report: Feature Selection, Evaluation, Performance                                                                                                                                       |
+| **Weiqi – 530159119**  | - EDA, PCA, Batch Correction <br> - Week 7–9 minutes <br> - KNN (2 bins), Cox with LASSO, ARIMA <br> - Model Evaluation <br> - Schematic <br> - Presentation: Slides, Script & Delivery <br> - Report: Conclusion, Discussion                                                                                                                                                           |
+| **Chunyu – 520377509** | - Loaded TCGA data <br> - Literature review <br> - Data cleaning, Cox model <br> - Optimised LASSO <br> - Presentation Q\&A <br> - Report: Executive Summary, Background                                                                                                                                                                                                                |
+| **Brian – 510436924**  | - Literature review & melanoma consultation <br> - Week 5 minutes <br> - MICE model, Hazard Ratio, Model Evaluation <br> - Shiny app templates <br> - Final Q\&A <br> - Report: Methodology, Model Construction                                                                                                                                                                         |
+
+:::
+
+Table 2: Contributions
+
+
+# References
+::: {#refs}
+:::
+
+\setcounter{section}{0}
+\renewcommand{\thesection}{\Alph{section}}
+
+\setcounter{table}{0}
+\renewcommand{\thetable}{A\arabic{table}}
+
+\setcounter{figure}{0}
+\renewcommand{\thefigure}{A\arabic{figure}}
+
+
+# Appendices
+
+## Appendix A: EDA Plots {#sec-eda-plots}
+
+```{r fig-survival-age, fig.cap="Plot A: Suvival Distribution by Cancer Stage, Plot B: Age Distribution, Plot C: Age Distribution by Cancer Stage", fig.width=12, fig.height=10, warning=FALSE}
+stage <- ggplot(na.omit(clinical), aes(x = ajcc_pathologic_stage, y = survival_time, fill = ajcc_pathologic_stage)) +
+  geom_boxplot() +
+  labs(title = "Survival by Cancer Stage", x = "AJCC Pathologic Stage", 
+       y = "Survival (years)") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+
+df <- data.frame(age = colData(query2)$days_to_birth / -365)
+
+age <- ggplot(df, aes(x = age)) +
+  geom_histogram(binwidth = 5, fill = "#ffbd59", color = "black") +
+  labs(title = "Age Distribution", x = "Age (years)", y = "Count") +
+  theme_minimal()
+
+age_stage <- ggplot(clinical, 
+       aes(x = ajcc_pathologic_stage, y = age_diagnosis, fill = ajcc_pathologic_stage)) +
+  geom_boxplot() +
+  labs(title = "Age Distribution by Cancer Stage", 
+       x = "AJCC Pathologic Stage", 
+       y = "Age at Diagnosis (years)") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none")
+
+(stage | age) / age_stage +
+  plot_layout(heights = c(1, 1.2)) + plot_annotation(tag_levels = 'A')
+```
+
+## Appendix B: PCA Plots
+
+```{r warning=FALSE, message=FALSE, results='hide', fig.width=14, fig.height=20}
+gene_var <- apply(log_expr, 1, var)
+top_var_genes <- names(sort(gene_var, decreasing = TRUE))[1:min(1000, length(gene_var))]
+expr_for_pca <- log_expr[top_var_genes, ]
+
+pca_result <- prcomp(t(expr_for_pca), scale = TRUE, center = TRUE)
+
+clinical_pca <- colData(query2) %>% 
+  as.data.frame() %>%
+  dplyr::select(gender, ajcc_pathologic_stage)
+
+pca_data <- data.frame(
+  Sample = colnames(expr_for_pca),
+  Gender = clinical_pca$gender,
+  Stage = ifelse(is.na(clinical_pca$ajcc_pathologic_stage), "Unknown", clinical_pca$ajcc_pathologic_stage),
+  pca_result$x
+)
+
+var_explained <- round(100 * pca_result$sdev^2 / sum(pca_result$sdev^2), 1)
+
+gender_levels <- unique(clinical_pca$Gender)
+stage_levels <- c("Stage 0", "Stage I", "Stage IA", "Stage IB",
+                  "Stage II", "Stage IIA", "Stage IIB", "Stage IIC",
+                  "Stage III", "Stage IIIA", "Stage IIIB", "Stage IIIC",
+                  "Stage IV", "Unknown")
+stage_colors <- c("#e6194b", "#3cb44b", "#ffe119", "#4363d8", "#f58231", "#911eb4",
+                  "#46f0f0", "#f032e6", "#bcf60c", "#fabebe", "#008080",
+                  "#e6beff", "#9a6324", "#800000")
+names(stage_colors) <- stage_levels
+
+p_b_1 <- ggplot(pca_data, aes(x = PC1, y = PC2, color = Stage, shape = Gender)) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_color_manual(values = stage_colors) +
+  scale_shape_manual(values = c("male" = 16, "female" = 15, "unknown" = 17)) +  # circle, square, triangle
+  labs(
+    title = "PCA Plot of Top Variable Genes",
+    x = paste0("PC1 (", var_explained[1], "% variance)"),
+    y = paste0("PC2 (", var_explained[2], "% variance)"),
+    color = "Stage",
+    shape = "Gender"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = "right",
+    panel.grid.major = element_line(color = "gray90"),
+    panel.grid.minor = element_blank()
+  )
+
+p_b_2 <- ggplot(pca_data, aes(x = PC2, y = PC3, color = Stage, shape = Gender)) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_color_manual(values = stage_colors) +
+  scale_shape_manual(values = c("male" = 16, "female" = 15, "unknown" = 17)) +  # circle, square, triangle
+  labs(
+    title = "PCA Plot of Top Variable Genes",
+    x = paste0("PC2 (", var_explained[2], "% variance)"),
+    y = paste0("PC3 (", var_explained[3], "% variance)"),
+    color = "Stage",
+    shape = "Gender"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = "right",
+    panel.grid.major = element_line(color = "gray90"),
+    panel.grid.minor = element_blank()
+  )
+
+p_b_3 <- ggplot(pca_data, aes(x = PC3, y = PC4, color = Stage, shape = Gender)) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_color_manual(values = stage_colors) +
+  scale_shape_manual(values = c("male" = 16, "female" = 15, "unknown" = 17)) +  # circle, square, triangle
+  labs(
+    title = "PCA Plot of Top Variable Genes",
+    x = paste0("PC3 (", var_explained[3], "% variance)"),
+    y = paste0("PC4 (", var_explained[4], "% variance)"),
+    color = "Stage",
+    shape = "Gender"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = "right",
+    panel.grid.major = element_line(color = "gray90"),
+    panel.grid.minor = element_blank()
+  )
+
+gene_var_bc <- apply(combat_expr, 1, var)
+top_var_genes_bc <- names(sort(gene_var_bc, decreasing = TRUE))[1:min(1000, length(gene_var_bc))]
+expr_for_pca_bc <- combat_expr[top_var_genes_bc, ]
+
+pca_result_bc <- prcomp(t(expr_for_pca_bc), scale. = TRUE, center = TRUE)
+
+clinical_pca <- colData(query2) %>% 
+  as.data.frame() %>%
+  dplyr::select(gender, ajcc_pathologic_stage)
+
+pca_data_bc <- data.frame(
+  Sample = colnames(expr_for_pca_bc),
+  Gender = clinical_pca$gender,
+  Stage = ifelse(is.na(clinical_pca$ajcc_pathologic_stage), "Unknown", clinical_pca$ajcc_pathologic_stage),
+  pca_result_bc$x
+)
+
+var_explained_bc <- round(100 * pca_result_bc$sdev^2 / sum(pca_result_bc$sdev^2), 1)
+
+p_a_1 <- ggplot(pca_data_bc, aes(x = PC1, y = PC2, color = Stage, shape = Gender)) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_color_manual(values = stage_colors) +
+  scale_shape_manual(values = c("male" = 16, "female" = 15, "unknown" = 17)) +
+  labs(
+    title = "PCA Plot After Batch Correction (PC1 vs PC2)",
+    x = paste0("PC1 (", var_explained_bc[1], "% variance)"),
+    y = paste0("PC2 (", var_explained_bc[2], "% variance)"),
+    color = "Stage",
+    shape = "Gender"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = "right",
+    panel.grid.major = element_line(color = "gray90"),
+    panel.grid.minor = element_blank()
+  )
+
+p_a_2 <- ggplot(pca_data_bc, aes(x = PC2, y = PC3, color = Stage, shape = Gender)) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_color_manual(values = stage_colors) +
+  scale_shape_manual(values = c("male" = 16, "female" = 15, "unknown" = 17)) +
+  labs(
+    title = "PCA Plot After Batch Correction (PC2 vs PC3)",
+    x = paste0("PC2 (", var_explained_bc[2], "% variance)"),
+    y = paste0("PC3 (", var_explained_bc[3], "% variance)"),
+    color = "Stage",
+    shape = "Gender"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = "right",
+    panel.grid.major = element_line(color = "gray90"),
+    panel.grid.minor = element_blank()
+  )
+
+
+p_a_3 <- ggplot(pca_data_bc, aes(x = PC3, y = PC4, color = Stage, shape = Gender)) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_color_manual(values = stage_colors) +
+  scale_shape_manual(values = c("male" = 16, "female" = 15, "unknown" = 17)) +
+  labs(
+    title = "PCA Plot After Batch Correction (PC3 vs PC4)",
+    x = paste0("PC3 (", var_explained_bc[3], "% variance)"),
+    y = paste0("PC4 (", var_explained_bc[4], "% variance)"),
+    color = "Stage",
+    shape = "Gender"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = "right",
+    panel.grid.major = element_line(color = "gray90"),
+    panel.grid.minor = element_blank()
+  )
+
+
+```
+
+```{r fig-pca, fig.cap="PCA Before and After Batch Correction", fig.width=16, fig.height=20, warning=FALSE}
+# Remove the individual titles in each plot, so you can add a single title above each group
+p_b_1 <- p_b_1 + labs(title = NULL)
+p_b_2 <- p_b_2 + labs(title = NULL)
+p_b_3 <- p_b_3 + labs(title = NULL)
+
+p_a_1 <- p_a_1 + labs(title = NULL)
+p_a_2 <- p_a_2 + labs(title = NULL)
+p_a_3 <- p_a_3 + labs(title = NULL)
+
+# Create title plots as empty plots with just the title text
+title_before <- ggplot() + 
+  annotate("text", x = 0, y = 0, label = "Before Batch Correction", size = 6, fontface = "bold") + 
+  theme_void() +
+  theme(
+    plot.margin = margin(t = 0, r = 0, b = 0, l = 0),
+  ) +
+  coord_cartesian(clip = "off", xlim = c(-0.5, 0.5), ylim = c(-0.1, 0.1), expand = FALSE)
+
+title_after <- ggplot() + 
+  annotate("text", x = 0, y = 0, label = "After Batch Correction", size = 6, fontface = "bold") + 
+  theme_void() +
+  theme(
+    plot.margin = margin(t = 0, r = 0, b = 0, l = 0),
+  ) +
+  coord_cartesian(clip = "off", xlim = c(-0.5, 0.5), ylim = c(-0.1, 0.1), expand = FALSE)
+
+before_batch <- (title_before / (p_b_1 | p_b_2) / p_b_3) + 
+  plot_layout(heights = c(0.1, 1, 1)) +  
+  plot_annotation(
+    theme = theme(plot.title = element_text(size = 18, face = "bold", hjust = 0.5))
+  )
+
+after_batch <- (title_after / (p_a_1 | p_a_2) / p_a_3) + 
+  plot_layout(heights = c(0.15, 1, 1)) +
+  plot_annotation(
+    theme = theme(plot.title = element_text(size = 18, face = "bold", hjust = 0.5))
+  )
+
+# Stack rows vertically
+final_plot <- wrap_plots(before_batch, after_batch, ncol = 1, guides = "collect") & 
+  theme(legend.position = "right")
+
+# Print final combined plot
+print(final_plot)
+
+```
+
+## Appendix C: Shiny Screenshots {#sec-shiny-pictures}
+
+![Shiny App About](Resources/shiny_about.jpeg){fig-cap="Figure 6: Shiny App About Page" #fig-shiny-about}
+
+![Shiny App Calculate](Resources/shiny_calculate.jpeg){fig-cap="Figure 7: Shiny App Calculate Page" #fig-shiny-calculate}
+
+![Shiny App Explaination](Resources/shiny_explaination.jpeg){fig-cap="Figure 8: Shiny App Model Explaination Page" #fig-shiny-explain}
+
+![Shiny App Explaination](Resources/shiny_dataset.jpeg){fig-cap="Figure 9: Shiny App Dataset Exploration Page" #fig-shiny-dataset}
+
+## Appendix D: Data Preprocessing Code {#sec-data-preprocessing}
+
+### Single Imputation
+
+```{r eval=FALSE, warning=FALSE, message=FALSE}
+library(TCGAbiolinks)
+library(SummarizedExperiment)
+library(biomaRt)
+library(dplyr)
+library(stringr)
+library(ggplot2)
+library(limma)
+library(survival)
+library(survminer)
+library(sva)
+library(reshape2)
+library(caret)
+library(glmnet)
+library(tibble)
+library(survcomp)
+library(patchwork)
+library(dplyr)
+library(knitr)
+library(kableExtra)
+library(DT)
+
+data <- load("Resources/SKCM.rda")
+clinical_followup <- read.csv("Resources/clinical_followup.csv")
+# Extract clinical data
+clinical <- colData(query2) %>% 
+  as.data.frame() %>%
+  dplyr::select(gender, vital_status, days_to_death, 
+               ajcc_pathologic_stage, age_at_diagnosis)
+# Create proper survival object
+clinical <- clinical %>%
+  mutate(
+    # Calculate survival time in years
+    survival_time = ifelse(vital_status == "Alive", NA, days_to_death / 365),
+    event = ifelse(vital_status == "Dead", 1, 0),
+    
+    # Convert age to years
+    age_diagnosis = age_at_diagnosis / 365
+  ) %>%
+  # Handle missing values
+  mutate(
+    age_diagnosis = ifelse(is.na(age_diagnosis), median(age_diagnosis, na.rm = TRUE), age_diagnosis),
+    ajcc_pathologic_stage = ifelse(is.na(ajcc_pathologic_stage), "Unknown", ajcc_pathologic_stage)
+  )
+clinical <- clinical %>%
+  mutate(patient_barcode = str_sub(rownames(clinical), 1, 12)) %>%
+  mutate(full_barcode = rownames(clinical))
+# First, select the most recent follow-up entry for each patient
+followup_latest <- clinical_followup %>%
+  group_by(bcr_patient_barcode) %>%
+  filter(!is.na(days_to_last_followup)) %>%
+  slice_max(order_by = days_to_last_followup, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  dplyr::select(bcr_patient_barcode, days_to_last_followup)
+clinical<- clinical %>%
+  left_join(followup_latest, by = c("patient_barcode" = "bcr_patient_barcode"))
+clinical <- clinical %>%
+  column_to_rownames("full_barcode")
+clinical <- clinical %>%
+  mutate(
+    days_to_death = ifelse(vital_status == "Alive", days_to_last_followup, days_to_death),
+    survival_time = ifelse(vital_status == "Alive", days_to_last_followup / 365, survival_time)
+  )
+clinical <- clinical%>%
+  dplyr::select(-patient_barcode, -days_to_last_followup, -age_at_diagnosis, -vital_status)
+clinical <- clinical %>%
+  filter(!is.na(survival_time))
+clinical <- clinical %>%
+  filter(survival_time > 0)
+fpkm <- assay(query2, "fpkm_uq_unstrand")
+log_expr <- log2(fpkm + 1)
+
+ids <- as.character(colData(query2)$barcode)
+batch <- sapply(strsplit(ids, "-"), function(x) {
+  if (length(x) >= 6) return(x[6]) else return(NA)
+})
+gene_var <- apply(log_expr, 1, var)
+log_expr_filtered <- log_expr[gene_var > 0, ]
+```
+
+### MICE
+
+```{r eval=FALSE, warning=FALSE, message=FALSE}
+# Load required libraries
+library(mice)
+library(survival)
+library(glmnet)
+library(dplyr)
+library(survcomp)
+
+# Step 1: Prepare clinical data (same as new initial Cox model)
+# Ensure categorical variables are factors
+clinical$event <- as.factor(clinical$event)
+clinical$gender <- as.factor(clinical$gender)
+clinical$vital_status <- as.factor(clinical$vital_status)
+clinical$ajcc_pathologic_stage <- as.factor(clinical$ajcc_pathologic_stage)
+
+# Validate event levels
+cat("Event levels before cleaning:\n")
+print(levels(clinical$event))
+if (!all(levels(clinical$event) %in% c("0", "1"))) {
+  warning("Unexpected event levels; cleaning to 0/1")
+  clinical$event <- factor(clinical$event, levels = c("0", "1"), exclude = NA)
+}
+
+# Simplify ajcc_pathologic_stage into Early vs. Late
+clinical <- clinical %>%
+  mutate(
+    stage_simplified = factor(
+      case_when(
+        ajcc_pathologic_stage %in% c("Stage I", "Stage IA", "Stage IB", "Stage II", "Stage IIA", "Stage IIB", "Stage IIC") ~ "Early",
+        ajcc_pathologic_stage %in% c("Stage III", "Stage IIIA", "Stage IIIB", "Stage IIIC", "Stage IV", "Unknown") ~ "Late",
+        TRUE ~ NA_character_
+      ),
+      levels = c("Early", "Late")
+    )
+  )
+
+# Filter NA values and invalid survival_time
+clinical <- clinical %>%
+  filter(!is.na(survival_time) & survival_time > 0 & !is.na(event))
+cat("After filtering NAs and invalid survival_time:\n")
+cat("Summary of survival_time:\n")
+print(summary(clinical$survival_time))
+cat("Event counts:\n")
+print(table(clinical$event, useNA = "always"))
+cat("Number of events:", sum(clinical$event == "1", na.rm = TRUE), "\n")
+
+# Step 2: Impute clinical data
+imp <- mice(
+  clinical %>%
+    select(gender, vital_status, stage_simplified, age_diagnosis, survival_time, event),
+  m = 5,
+  method = c("logreg", "logreg", "logreg", "pmm", "pmm", "logreg"),
+  seed = 123,
+  printFlag = FALSE
+)
+```
+
+
+## Appendix E: Model Training Code {#sec-model-training}
+
+```{r eval=FALSE, warning=FALSE}
+# Convert categorical variables to dummy variables
+gender_dummies <- model.matrix(~ gender - 1, data = cox_data)
+ajcc_stage_dummies <- model.matrix(~ ajcc_pathologic_stage - 1, data = cox_data)
+
+# Combine the dummy variables with the numeric gene expression data
+x <- cbind(cox_data[, -c(4, 5, 1, 2, 3)], gender_dummies, ajcc_stage_dummies)
+x <- as.matrix(x)
+
+# Ensure survival data is in the correct format
+y <- Surv(cox_data$survival_time, cox_data$event)
+
+# Fit the Cox model with the glmnet
+cv_fit <- cv.glmnet(x, y, family = "cox")
+lambda_min <- cv_fit$lambda.min
+cox_summary <- summary(cv_fit)
+
+# Get the linear predictors for each observation (risk scores)
+risk_scores <- predict(cv_fit, s = lambda_min, newx = x, type = "link")
+
+# Calculate concordance index
+c_index <- concordance.index(x = risk_scores,
+                             surv.time = cox_data$survival_time,
+                             surv.event = cox_data$event,
+                             method = "noether")
+
+# Extract non-zero coefficients at lambda.min
+coef_df <- as.data.frame(as.matrix(coef(cv_fit, s = "lambda.min")))
+coef_df$feature <- rownames(coef_df)
+colnames(coef_df)[1] <- "coefficient"
+
+# Filter non-zero coefficients
+nonzero_coef <- coef_df %>%
+  filter(coefficient != 0)
+
+# Filter clinical features 
+all_clinical <- nonzero_coef %>%
+  filter(!str_detect(feature, "^ENSG"))
+all_clinical <- all_clinical %>%
+  mutate(feature = case_when(
+    str_starts(feature, "ajcc_pathologic_stage") ~ str_remove(feature, "ajcc_pathologic_stage"),
+    feature == "age_diagnosis" ~ "Age at Diagnosis",
+    TRUE ~ feature 
+  ),
+  feature = str_trim(feature))
+
+# Plot top clinical features
+ggplot(all_clinical, aes(x = reorder(feature, coefficient), y = coefficient, fill = coefficient >= 0)) +
+  geom_bar(stat = "identity") + 
+  scale_fill_manual(values = c("green", "red"),
+                  labels = c("Protective", "Risk"),
+                  name = "Effect") +
+  coord_flip() +
+  labs(title = "Clinical Feature Importance",
+       x = "Feature",
+       y = "Coefficient") +
+  theme_minimal()
+
+# Convert risk scores to a numeric vector
+risk_scores_vec <- as.vector(risk_scores)
+
+# Add to your data frame
+cox_data$linear_risk <- risk_scores_vec
+
+ggplot(cox_data, aes(x = linear_risk)) +
+  geom_histogram(bins = 30, fill = "#ffbd59", color = "white") +
+  labs(title = "Risk Score Distribution",
+       x = "Scaled Linear Risk",
+       y = "Count") +
+  theme_minimal()
+
+ggsurvplot(survfit(Surv(cox_data$survival_time, cox_data$event) ~ 1), 
+           data = cox_data, 
+           risk.table = TRUE,       
+           pval = TRUE,             
+           conf.int = TRUE,         
+           xlab = "Survival Time",  
+           ylab = "Survival Probability", 
+           title = "Survival Curve for Cox Model")
+```
+
+## Appendix F: Shiny Code {#sec-shiny-code}
+
+```{r eval=FALSE, warning=FALSE}
+library(shiny)
+library(shinydashboard)
+library(DT)
+library(survival)
+library(survminer)
+library(dplyr)
+library(ggplot2)
+library(glmnet)
+library(stringr)
+library(tools)
+library(biomaRt)
+library(plotly)
+
+# Load TCGA data and pretrained model
+load("Resources/SKCM.rda")       # contains query2
+load("Resources/cox_trials.RData")   # contains cv_fit, lambda_min, etc.
+clinical_followup <- read.csv("clinical_followup.csv")
+
+options(shiny.maxRequestSize = 200*1024^2)
+
+# UI Section
+ui <- dashboardPage(
+  skin = "yellow",
+  
+  dashboardHeader(
+    title = "Skin Cancer Survival Predictor",
+    titleWidth = 350
+  ),
+  
+  dashboardSidebar(
+    width = 250,
+    sidebarMenu(
+      menuItem("About", tabName = "about", icon = icon("info-circle")),
+      menuItem("Calculator", tabName = "calculator", icon = icon("calculator")),
+      menuItem("Model Explanation", tabName = "model", icon = icon("chart-line")),
+      menuItem("Dataset Explorer", tabName = "explore", icon = icon("database"))
+    )
+  ),
+  
+  dashboardBody(
+    # Custom CSS styling
+    tags$head(
+      tags$style(HTML("
+        /* Custom branding and UI elements */
+        .skin-yellow .body {
+        background-color: #fff6e8;
+        }
+        .skin-yellow .main-header .logo {
+          background-color: #ffbd59;
+          color: #000000;
+          font-weight: bold;
+          font-size: 18px;
+        }
+        .skin-yellow .main-header .navbar {
+          background-color: #ffbd59;
+        }
+        .skin-yellow .main-sidebar {
+          background-color: #ffbd59 !important;
+        }
+        .skin-yellow .main-sidebar .sidebar-menu > li > a {
+          color: #000000;
+          font-weight: 500;
+        }
+        .skin-yellow .main-sidebar .sidebar-menu > li.active > a {
+          background-color: #fdce87;
+          color: black;
+        }
+        .skin-yellow .main-sidebar .sidebar-menu > li:hover > a {
+          background-color: #fdce87;
+          color: black;
+        }
+        
+        /* Content area styling */
+        .content-wrapper {
+          background-color: #fff6e8;
+        }
+        
+        /* Box styling */
+        .box.box-solid.box-primary > .box-header {
+          color: #000000;
+          background-color: #ffbd59;
+        }
+        .box.box-solid.box-primary {
+          border-color: #ffbd59;
+          background-color: #ffeeb6;
+        }
+        
+        /* Button styling */
+        .btn-primary {
+          background-color: #ffbd59 !important;
+          border-color: #ffbd59 !important;
+          color: #000000 !important;
+          font-weight: bold;
+          transition: all 0.3s ease;
+        }
+        .btn-primary:hover {
+          background-color: #fdce87 !important;
+          border-color: #fdce87 !important;
+        }
+        
+        /* Text elements */
+        h1, h2, h3, h4 {
+          font-weight: bold;
+          color: #333;
+        }
+        
+        /* Results section styling */
+        .results-highlight {
+          background-color: #ffeeb6;
+          padding: 15px;
+          border-left: 5px solid #ffbd59;
+          margin-bottom: 15px;
+        }
+        
+        /* Risk level indicators */
+        .risk-low {
+          color: #4CAF50;
+          font-weight: bold;
+        }
+        .risk-medium {
+          color: #FF9800;
+          font-weight: bold;
+        }
+        .risk-high {
+          color: #F44336;
+          font-weight: bold;
+        }
+        .progress-bar {
+          background-color: #fdce87 !important;  /* Lighter blue */
+          color: black;
+        }
+        .black-bordered-tables table, 
+        .black-bordered-tables th, 
+        .black-bordered-tables td {
+          border: 1px solid black !important;
+          border-collapse: collapse !important;
+        }
+      "))
+    ),
+    
+    tabItems(
+      # About tab
+      tabItem(tabName = "about",
+              fluidRow(
+                column(
+                  width = 12,
+                  box(
+                    width = NULL,
+                    status = "primary",
+                    solidHeader = TRUE,
+                    title = "Welcome to the Skin Cancer Survival Predictor",
+                    p("Skin cancer is the abnormal growth of skin cells, often caused by excessive exposure to ultraviolet (UV) radiation from the 
+                    sun or tanning beds. It is the most common type of cancer and typically develops on areas of the skin that are frequently 
+                    exposed to sunlight, such as the face, neck, and arms. There are three main types: basal cell carcinoma, squamous cell 
+                    carcinoma, and melanoma, the most dangerous form, which can spread to other parts of the body if not detected early. 
+                    Preventative measures include using sunscreen, wearing protective clothing, and avoiding sun exposure during peak hours. 
+                    Early detection and treatment significantly improve outcomes."),
+                    p("This calculator utilises melanoma patient demographics and gene expression data to predict survival probability and provides 
+                    healthcare professionals with personalised insights that may help improve patient outcomes and overall well-being."),
+                    
+                    h4("How to Use This Tool", style = "margin-top: 30px; border-bottom: 2px solid #ffbd59; padding-bottom: 10px;"),
+                    tags$ol(
+                      tags$li("Navigate to the ", tags$b("Calculator"), " tab."),
+                      tags$li("Input patient details, including:",
+                              tags$ul(
+                                tags$li("Age"),
+                                tags$li("Gender"),
+                                tags$li("Cancer Stage")
+                              )
+                      ),
+                      tags$li("Upload the patient's gene expression data (.csv or .RData file) or use default values."),
+                      tags$li("Click on the ", tags$b("Predict"), " button."),
+                      tags$li("View the results including survival curve, risk assessment, and recommended lifestyle changes.")
+                    ),
+                    
+                    h4("About the Model", style = "margin-top: 30px; border-bottom: 2px solid #ffbd59; padding-bottom: 10px;"),
+                    p("This application uses a Cox Proportional Hazards model with LASSO regularisation trained on The Cancer Genome Atlas (TCGA) 
+                    melanoma dataset. The model integrates both clinical and genomic features to provide a comprehensive risk assessment."),
+                    p("For more detailed information about the model, including feature importance and performance metrics, 
+                    please visit the ", tags$b("Model"), " tab.")
+                  )
+                )
+              )
+      ),
+      
+      # Calculator tab
+      tabItem(tabName = "calculator",
+              h2("Calculate Survival Probability", style = "margin-bottom: 25px;"),
+              fluidRow(
+                # Left column for demographics
+                column(width = 6,
+                       box(
+                         title = "Patient Demographics",
+                         solidHeader = TRUE,
+                         width = NULL,
+                         status = "primary",
+                         height = "auto",
+                         collapsible = TRUE,
+                         
+                         # Demographics input fields
+                         div(
+                           class = "form-group",
+                           selectInput("gender", "Gender", 
+                                       choices = c("Male", "Female"),
+                                       selected = "Male",
+                                       width = "100%"
+                           )
+                         ),
+                         div(
+                           class = "form-group",
+                           numericInput("age", "Age (Years)", 
+                                        value = 60, 
+                                        min = 0, 
+                                        max = 120,
+                                        step = 1,
+                                        width = "100%"
+                           )
+                         ),
+                         div(
+                           class = "form-group",
+                           selectInput("stage", "Cancer Stage", 
+                                       choices = c("Stage 0", "Stage I", "Stage IA", 
+                                                   "Stage IB", "Stage II", "Stage IIA",
+                                                   "Stage IIB", "Stage IIC", "Stage III", 
+                                                   "Stage IIIA", "Stage IIIB", "Stage IIIC", 
+                                                   "Stage IV", "Unknown"),
+                                       selected = "Stage II",
+                                       width = "100%"
+                           )
+                         )
+                       ),
+                       
+                       # Key gene expression inputs
+                       uiOutput("geneExpressionInputs")
+                ),
+                
+                # Right column for file upload and predict button
+                column(width = 6,
+                       box(
+                         title = "Gene Expression Upload",
+                         solidHeader = TRUE,
+                         status = "primary",
+                         width = NULL,
+                         height = "auto",
+                         collapsible = TRUE,
+                         
+                         p("Upload a file containing gene expression values for additional genes. The file can be in CSV format or RData format."),
+                         
+                         # File upload input
+                         fileInput("file", "Upload Gene Expression Data", 
+                                   accept = c(".csv", ".txt", ".RData", ".rda", ".Rdata"),
+                                   width = "100%"),
+                         
+                         tags$div(
+                           class = "alert",
+                           style = "background-color: #fcbb65; color: black; border-color: #fcbb65;",
+                           HTML("<strong>Note:</strong> If no file is uploaded, default values will be used for genes.")
+                         ),
+                         
+                         # Template download link
+                         div(
+                           style = "margin-top: -15px;",
+                           downloadLink("download_template", "Download template file")
+                         ),
+                         
+                         # Predict button
+                         div(
+                           style = "text-align: center; margin-top: 20px;",
+                           actionButton("predict", "Predict Survival", 
+                                        class = "btn-primary",
+                                        icon = icon("calculator"),
+                                        style = "width: 80%; font-size: 16px; padding: 10px;")
+                         )
+                       )
+                )
+              ),
+              
+              # Results section (conditional on predict button being clicked)
+              conditionalPanel(
+                condition = "input.predict > 0",
+                h3("Survival Prediction Results", style = "margin-top: 30px; margin-bottom: 20px;"),
+                
+                fluidRow(
+                  column(width = 8,
+                         box(
+                           title = "Survival Probability Curve",
+                           solidHeader = TRUE,
+                           status = "primary",
+                           width = NULL,
+                           plotlyOutput("survivalPlot", height = "400px")
+                         )
+                  ),
+                  
+                  column(width = 4,
+                         box(
+                           title = "Risk Assessment",
+                           solidHeader = TRUE,
+                           status = "primary",
+                           width = NULL,
+                           
+                           div(class = "results-highlight",
+                               h4("Risk Score:"),
+                               textOutput("riskScore"),
+                               p(HTML("<span style='color: #b34700; font-weight: bold;'>See Below for Risk Distribution</span>")),
+                               
+                               h4("Risk Group:"),
+                               htmlOutput("riskGroup"),
+                               
+                               h4("5-Year Survival Probability:"),
+                               textOutput("survivalProb")
+                           )
+                         )
+                  )
+                ),
+                
+                # New separate section for Risk Distribution
+                fluidRow(
+                  column(width = 12,
+                         box(
+                           title = "Risk Distribution",
+                           solidHeader = TRUE,
+                           status = "primary",
+                           width = NULL,
+                           
+                           plotlyOutput("riskBoxPlot", height = "250px"),
+                           p("This shows where the patient's risk score (red dot) falls within the overall distribution of risk scores from the training cohort. The dashed lines indicate thresholds for risk groups.")
+                         )
+                  )
+                ),
+                
+                fluidRow(
+                  column(width = 12,
+                         box(
+                           title = "Lifestyle Recommendations",
+                           solidHeader = TRUE,
+                           status = "primary",
+                           width = NULL,
+                           
+                           uiOutput("recommendations")
+                         )
+                  )
+                )
+              )
+      ),
+      
+      # Model tab
+      tabItem(tabName = "model",
+              h2("Model Explanation", style = "margin-bottom: 25px;"),
+              
+              fluidRow(
+                column(width = 12,
+                       box(
+                         title = "About the Cox Proportional Hazards Model",
+                         solidHeader = TRUE,
+                         status = "primary",
+                         width = NULL,
+                         
+                         p("This survival calculator uses gene expression and clinical data from melanoma patients (SKCM) to build a survival prediction model using the Cox proportional hazards model. 
+                         The goal is to identify genes and clinical features associated with patient survival, and to predict a risk score for each patient."),
+                         
+                         p("The Cox model is a semi-parametric regression model commonly used in medical research for analyzing survival data. It estimates the effect of different variables on the time to event (in this case, time to death or last follow-up)."),
+                         
+                         p("LASSO regularisation was used to select the most predictive features while avoiding overfitting. This approach helps identify the key genes and clinical variables that most strongly associate with survival outcomes.")
+                       )
+                )
+              ),
+              
+              fluidRow(
+                column(width = 12,
+                       box(
+                         title = "Feature Importance Analysis",
+                         solidHeader = TRUE,
+                         status = "primary",
+                         width = NULL,
+                         
+                         h4("Top Genes"),
+                         plotlyOutput("geneImportancePlot", height = "500px", width = "auto"),
+                         p("This bar plot visualises the most influential genes identified by the LASSO-regularised Cox proportional hazards model, 
+                           based on their non-zero coefficients. Positive coefficients (red bars) indicate genes whose higher expression is 
+                           associated with increased risk (worse prognosis), while negative coefficients (blue bars) indicate genes whose 
+                           higher expression is associated with decreased risk (better prognosis)."),
+                         
+                         h4("Clinical Features"),
+                         plotlyOutput("clinicalImportancePlot", height = "400px"),
+                         p("This bar plot visualises the most influential clinical demographics identified by the LASSO-regularised Cox proportional 
+                           hazards model. Positive coefficients indicate features associated with increased risk, while negative coefficients 
+                           indicate features associated with decreased risk.")
+                       )
+                )
+              ),
+              
+              fluidRow(
+                column(width = 6,
+                       box(
+                         title = "Risk Score Distribution",
+                         solidHeader = TRUE,
+                         status = "primary",
+                         width = NULL,
+                         plotlyOutput("riskDistributionPlot", height = "350px"),
+                         p("This histogram shows the distribution of risk scores across all patients in the training cohort. 
+                           The risk score is a linear predictor from the Cox proportional hazards model, with higher values indicating greater risk.")
+                       )
+                ),
+                
+                column(width = 6,
+                       box(
+                         title = "Model Performance Metrics",
+                         solidHeader = TRUE,
+                         status = "primary",
+                         width = NULL,
+                         
+                         div(
+                           style = "padding: 15px;",
+                           tableOutput("metricsTable")
+                         ),
+                         
+                         div(
+                           p("This metric indicates the performance of our Cox proportional hazards model:"),
+                           tags$ul(
+                             tags$li(strong("Concordance Index (C-index):"), " Measures the model's ability to correctly rank patients by their risk of an event. Values range from 0.5 (no discrimination) to 1.0 (perfect discrimination).")
+                           )
+                         )
+                       )
+                )
+              ),
+              
+              # Simplified PCA Plot Section with just one plot
+              fluidRow(
+                column(width = 12,
+                       box(
+                         title = "PCA Analysis of Gene Expression Data",
+                         solidHeader = TRUE,
+                         status = "primary",
+                         width = NULL,
+                         
+                         tabsetPanel(
+                           id = "pca_tab",
+                           tabPanel(HTML("<span style='color: #b34700; font-weight: bold;'>PC1 vs PC2</span>"), value = "pc1_2"),
+                           tabPanel(HTML("<span style='color: #b34700; font-weight: bold;'>PC2 vs PC3</span>"), value = "pc2_3"),
+                           tabPanel(HTML("<span style='color: #b34700; font-weight: bold;'>PC3 vs PC4</span>"), value = "pc3_4")
+                         ),
+                         
+                         plotlyOutput("pcaPlot", height = "500px"),
+                         
+                         p("This Principal Component Analysis (PCA) plot visualizes how melanoma samples cluster based on their gene expression profiles.
+                            Each point represents a patient, with the axes representing the principal components that capture the most variation in the data.
+                            Clustering patterns can reveal potential subgroups within melanoma patients that might correlate with clinical outcomes.")
+                       )
+                )
+              ),
+              # 
+              # fluidRow(
+              #   column(width = 12,
+              #          box(
+              #            title = "Information",
+              #            solidHeader = TRUE,
+              #            status = "warning",
+              #            width = NULL,
+              #            collapsible = TRUE,
+              #            collapsed = TRUE,
+              #            verbatimTextOutput("debugOutput")
+              #          )
+              #   )
+              # )
+      ),
+      
+      # Dataset Explorer tab
+      tabItem(tabName = "explore",
+              h2("TCGA Melanoma Dataset Explorer", style = "margin-bottom: 25px;"),
+              
+              fluidRow(
+                column(width = 12,
+                       box(
+                         title = "Dataset Overview",
+                         solidHeader = TRUE,
+                         status = "primary",
+                         width = NULL,
+                         
+                         p("This application uses data from The Cancer Genome Atlas (TCGA) Skin Cutaneous Melanoma (SKCM) project, 
+                           which provides comprehensive molecular profiling of melanoma patients."),
+                         
+                         h4("Summary Statistics", style = "margin-top: 20px;"),
+                         
+                         div(class = "black-bordered-tables",
+                             
+                             h5(HTML("<span style=' font-weight: bold;'>Gender Distribution</span>")),
+                             tableOutput("genderDist"),
+                             
+                             h5(HTML("<span style=' font-weight: bold;'>Stage Distribution</span>")),
+                             tableOutput("stageDist"),
+                             
+                             h5(HTML("<span style=' font-weight: bold;'>Age Statistics (Years)</span>")),
+                             tableOutput("ageStats")
+                         )
+                       )
+                       
+                )
+              ),
+              
+              fluidRow(
+                tabBox(
+                  title = "Browse Dataset",
+                  width = 12,
+                  id = "datasetTabs",
+                  
+                  tabPanel("Clinical Data",
+                           div(style = "margin-top: 10px;"),
+                           DTOutput("clinicalDataTable")
+                  ),
+                  
+                  tabPanel("Gene Expression Preview",
+                           div(style = "margin-top: 10px;"),
+                           p("Sample of gene expression data (log2 transformed FPKM values):"),
+                           DTOutput("expressionDataTable")
+                  )
+                )
+              )
+      )
+    )
+  )
+)
+
+# Server Section
+server <- function(input, output, session) {
+  # CRITICAL FIX: Identify model's feature structure immediately on startup
+  model_features <- reactive({
+    if (exists("cv_fit")) {
+      # Try to get the exact features used in the model
+      model_features <- try({
+        if (!is.null(cv_fit$glmnet.fit$beta)) {
+          rownames(cv_fit$glmnet.fit$beta)
+        } else {
+          NULL
+        }
+      }, silent = TRUE)
+      
+      # If that fails, try coefficients
+      if (inherits(model_features, "try-error") || is.null(model_features)) {
+        model_features <- rownames(coef(cv_fit, s = lambda_min))
+      }
+      
+      model_features
+    } else {
+      NULL
+    }
+  })
+  
+  # Extract top genes for display and input
+  top_genes <- reactive({
+    if (exists("coef_df")) {
+      # Extract non-zero coefficients for genes
+      nonzero_genes <- coef_df %>%
+        filter(coefficient != 0) %>%
+        filter(str_detect(feature, "^ENSG"))
+      
+      # Sort by coefficient magnitude and take top 5
+      top_genes <- nonzero_genes %>%
+        arrange(desc(abs(coefficient))) %>%
+        head(5)
+      
+      # Try to get gene symbols if not already available
+      if (!"gene_symbol" %in% colnames(top_genes)) {
+        tryCatch({
+          # Remove version suffix from Ensembl IDs
+          top_genes <- top_genes %>%
+            mutate(feature_clean = str_replace(feature, "\\..*$", ""))
+          
+          # Connect to Ensembl database
+          ensembl <- useEnsembl(biomart = "genes", dataset = "hsapiens_gene_ensembl")
+          
+          # Extract unique cleaned Ensembl IDs
+          ensembl_ids_clean <- unique(top_genes$feature_clean)
+          
+          # Query biomaRt for gene symbols
+          gene_map <- getBM(
+            attributes = c("ensembl_gene_id", "hgnc_symbol"),
+            filters = "ensembl_gene_id",
+            values = ensembl_ids_clean,
+            mart = ensembl
+          ) %>%
+            rename(ensembl_id = ensembl_gene_id, gene_symbol = hgnc_symbol)
+          
+          # Join gene symbols back
+          top_genes <- top_genes %>%
+            left_join(gene_map, by = c("feature_clean" = "ensembl_id"))
+          
+          # Add label
+          top_genes <- top_genes %>%
+            mutate(label = ifelse(is.na(gene_symbol) | gene_symbol == "", 
+                                  feature, 
+                                  paste0(gene_symbol, " (", feature, ")")))
+        }, error = function(e) {
+          # If biomaRt fails, just use the feature names
+          top_genes$label <- top_genes$feature
+        })
+      } else if (!"label" %in% colnames(top_genes)) {
+        # If gene_symbol exists but no label, create label
+        top_genes <- top_genes %>%
+          mutate(label = ifelse(is.na(gene_symbol) | gene_symbol == "", 
+                                feature, 
+                                paste0(gene_symbol, " (", feature, ")")))
+      }
+      
+      return(top_genes)
+    } else {
+      # Return empty dataframe if model not loaded
+      data.frame(
+        feature = character(),
+        coefficient = numeric(),
+        label = character()
+      )
+    }
+  })
+  
+  # Download template file
+  output$download_template <- downloadHandler(
+    filename = function() {
+      "gene_expression_template.csv"
+    },
+    content = function(file) {
+      if (exists("selected_genes") && length(selected_genes) > 0) {
+        # Create template with selected genes
+        gene_template <- data.frame(matrix(ncol = length(selected_genes) + 1, nrow = 1))
+        colnames(gene_template) <- c("sample_id", selected_genes)
+        gene_template[1, ] <- c("PATIENT_1", rep(2.5, length(selected_genes)))
+        
+        write.csv(gene_template, file, row.names = FALSE)
+      } else {
+        # Default template if model isn't loaded
+        genes <- top_genes()
+        if (nrow(genes) > 0) {
+          gene_template <- data.frame(matrix(ncol = nrow(genes) + 1, nrow = 1))
+          colnames(gene_template) <- c("sample_id", genes$feature)
+          gene_template[1, ] <- c("PATIENT_1", rep(2.5, nrow(genes)))
+        } else {
+          gene_template <- data.frame(sample_id = "PATIENT_1")
+        }
+        write.csv(gene_template, file, row.names = FALSE)
+      }
+    }
+  )
+  
+  # Function to load data from various file formats
+  loadExpressionData <- function(file_path) {
+    tryCatch({
+      file_ext <- tolower(tools::file_ext(file_path))
+      
+      if (file_ext %in% c("rdata", "rda")) {
+        # Load RData/RDA file
+        temp_env <- new.env()
+        load(file_path, envir = temp_env)
+        
+        # Get loaded objects
+        obj_names <- ls(temp_env)
+        
+        gene_data <- NULL
+        
+        # First priority: look for data frames or matrices
+        for (obj in obj_names) {
+          obj_data <- get(obj, envir = temp_env)
+          if (is.data.frame(obj_data) || is.matrix(obj_data)) {
+            if (exists("selected_genes")) {
+              matching_genes <- intersect(colnames(obj_data), selected_genes)
+              if (length(matching_genes) > 0) {
+                gene_data <- obj_data
+                break
+              }
+            } else {
+              gene_data <- obj_data
+              break
+            }
+          }
+        }
+        
+        return(gene_data)
+        
+      } else if (file_ext == "csv") {
+        # Handle CSVs only
+        return(read.csv(file_path, stringsAsFactors = FALSE))
+      } else {
+        stop("Unsupported file type. Please upload a .csv, .rda, or .RData file.")
+      }
+    }, error = function(e) {
+      warning(paste("Error loading expression data from file:", e$message))
+      return(NULL)
+    })
+  }
+  
+  # Prediction logic
+  observeEvent(input$predict, {
+    # Show progress indicator
+    withProgress(message = 'Generating prediction...', value = 0, {
+      
+      # CRITICAL FIX: Use the exact structure needed for the Cox model
+      # Create a complete patient data frame
+      # Stage 1: Initialise with zeros
+      features <- model_features()
+      
+      if (is.null(features) || length(features) == 0) {
+        showNotification("Error: Could not determine model features", type = "error")
+        return(NULL)
+      }
+      
+      # Create patient data with correct structure
+      patient_data <- data.frame(matrix(0, nrow = 1, ncol = length(features)))
+      colnames(patient_data) <- features
+      rownames(patient_data) <- "new_patient"
+      
+      incProgress(0.2, detail = "Processing demographics...")
+      
+      # Step 2: Fill in demographics
+      # Age
+      if ("age_diagnosis" %in% features) {
+        patient_data$age_diagnosis <- input$age
+      }
+      
+      # Gender (one-hot encoded)
+      if ("gendermale" %in% features) {
+        patient_data$gendermale <- ifelse(tolower(input$gender) == "male", 1, 0)
+      }
+      if ("genderfemale" %in% features) {
+        patient_data$genderfemale <- ifelse(tolower(input$gender) == "female", 1, 0)
+      }
+      
+      # Cancer stage (one-hot encoded)
+      for (feature in features) {
+        if (grepl("^ajcc_pathologic_stage", feature)) {
+          stage_name <- sub("^ajcc_pathologic_stage", "", feature)
+          patient_data[, feature] <- ifelse(input$stage == stage_name, 1, 0)
+        }
+      }
+      
+      incProgress(0.4, detail = "Processing gene expression data...")
+      
+      # Step 3: Fill in gene expression values from inputs
+      genes <- top_genes()
+      for (i in 1:nrow(genes)) {
+        gene_name <- genes$feature[i]
+        input_name <- paste0("gene_", gene_name)
+        
+        if (gene_name %in% features && !is.null(input[[input_name]])) {
+          patient_data[, gene_name] <- input[[input_name]]
+        }
+      }
+      
+      # Step 4: Add gene expression values from uploaded file
+      if (!is.null(input$file)) {
+        gene_data <- loadExpressionData(input$file$datapath)
+        
+        if (!is.null(gene_data) && nrow(gene_data) > 0) {
+          # Add genes from the uploaded file to patient data
+          for (gene in features) {
+            # Skip non-gene features and those already handled
+            if (!grepl("^ENSG", gene) || gene %in% genes$feature) {
+              next
+            }
+            
+            if (gene %in% colnames(gene_data)) {
+              patient_data[, gene] <- gene_data[[gene]][1]
+            }
+          }
+        }
+      }
+      
+      incProgress(0.6, detail = "Calculating risk score...")
+      
+      # Convert to matrix for prediction
+      patient_matrix <- as.matrix(patient_data)
+      
+      # Predict risk score
+      tryCatch({
+        risk_score <- as.numeric(predict(cv_fit, s = lambda_min, newx = patient_matrix, type = "link"))
+        
+        # Make sure it's a valid number
+        if (is.na(risk_score) || !is.finite(risk_score)) {
+          risk_score <- 0  # Default to neutral risk
+          showNotification("Warning: Could not calculate a valid risk score. Using default.", type = "warning")
+        }
+        
+        incProgress(0.8, detail = "Generating survival curve...")
+        
+        # Use the baseline survival to calculate survival curve
+        baseline_surv <- baseline_surv  # From loaded data
+        surv_times <- baseline_surv$time
+        surv_probs <- as.vector(baseline_surv$surv) ^ exp(risk_score)
+        
+        # Create risk groups based on quantiles from training data
+        risk_cutoffs <- quantile(cox_data$linear_risk, probs = c(0, 0.33, 0.66, 1), na.rm = TRUE)
+        
+        if (risk_score <= risk_cutoffs[2]) {
+          risk_group <- "Low"
+          risk_color <- "risk-low"
+        } else if (risk_score <= risk_cutoffs[3]) {
+          risk_group <- "Medium"
+          risk_color <- "risk-medium"
+        } else {
+          risk_group <- "High"
+          risk_color <- "risk-high"
+        }
+        
+        # Create survival curve data frame for plotting
+        surv_df <- data.frame(
+          Time = surv_times,
+          Probability = surv_probs
+        )
+        
+        incProgress(1.0, detail = "Rendering results...")
+        
+        # Display results
+        output$survivalPlot <- renderPlotly({
+          p <- ggplot(surv_df, aes(x = Time, 
+                              y = Probability,
+                              text = paste0("Time: ", round(Time, 2), "<br>",
+                                            "Probability: ", round(Probability, 3)))) +
+            geom_line(aes(group = 1), size = 1.2, color = "#fdce87") +
+            geom_ribbon(aes(group = 1, ymin = 0, ymax = Probability), alpha = 0.2, fill = "#fdce87") +
+            geom_hline(yintercept = 0.5, linetype = "dashed", color = "#F44336") +
+            labs(
+              subtitle = paste("Patient age:", input$age, "| Gender:", input$gender, "| Stage:", input$stage),
+              x = "Time (Years)",
+              y = "Survival Probability"
+            ) +
+            scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.1)) +
+            scale_x_continuous(breaks = seq(0, max(surv_df$Time), by = 2)) +
+            theme_minimal() +
+            theme(
+              plot.title = element_text(face = "bold", size = 16),
+              plot.subtitle = element_text(size = 12),
+              axis.title = element_text(size = 12),
+              axis.text = element_text(size = 10),
+              panel.grid.minor = element_blank()
+            )
+          
+          ggplotly(p, tooltip = "text")
+        })
+        
+        output$riskScore <- renderText({
+          paste(round(risk_score, 3))
+        })
+        
+        output$riskGroup <- renderUI({
+          HTML(paste0("<span class='", risk_color, "'>", risk_group, "</span>"))
+        })
+        
+        output$survivalProb <- renderText({
+          # Calculate 5-year survival probability
+          if (max(surv_df$Time) >= 5) {
+            five_year_prob <- approx(surv_df$Time, surv_df$Probability, xout = 5)$y
+          } else {
+            # If we don't have data out to 5 years, use the last point
+            five_year_prob <- tail(surv_df$Probability, 1)
+          }
+          
+          # Ensure value is between 0 and 100%
+          five_year_prob <- pmax(0.01, pmin(0.99, five_year_prob))
+          
+          paste(round(five_year_prob * 100, 1), "%")
+        })
+        
+        # NEW: Risk Score Box Plot
+        output$riskBoxPlot <- renderPlotly({
+          p <- ggplot() +
+            geom_boxplot(data = cox_data, aes(x = factor(0), y = linear_risk,
+                                              text = paste0("Linear Risk: ", round(linear_risk, 3))),
+                         fill = "#ffbd59", alpha = 0.7, width = 0.5) +
+            geom_jitter(data = cox_data, aes(x = factor(0), y = linear_risk,
+                                             text = paste0("Linear Risk: ", round(linear_risk, 3))),
+                        alpha = 0.2, width = 0.2, color = "#fdce87") +
+            geom_point(aes(x = factor(0), y = risk_score,
+                           text = paste0("Current Patient\nRisk Score: ", round(risk_score, 3))),
+                       color = "red", size = 5) +
+            geom_hline(yintercept = risk_cutoffs[2], linetype = "dashed", color = "#4CAF50") +
+            geom_hline(yintercept = risk_cutoffs[3], linetype = "dashed", color = "#F44336") +
+            geom_text(aes(x = factor(0.15), y = risk_cutoffs[2] + 0.15, 
+                          label = "Low Risk Threshold"), hjust = 0, vjust = -0.5, 
+                      color = "#4CAF50", size = 3.5) +
+            geom_text(aes(x = factor(0.15), y = risk_cutoffs[3] + 0.15, 
+                          label = "High Risk Threshold"), hjust = 0, vjust = 1.5, 
+                      color = "#F44336", size = 3.5) +
+            labs(y = "Risk Score") +
+            theme_minimal() +
+            theme(
+              axis.title.x = element_blank(),
+              axis.text.x = element_blank(),
+              axis.ticks.x = element_blank(),
+              panel.grid.minor = element_blank()
+            )
+          
+           ggplotly(p, tooltip = "text")
+        })
+        
+        # Generate lifestyle recommendations based on risk group
+        output$recommendations <- renderUI({
+          if (risk_group == "Low") {
+            HTML('<div class="panel panel-success">
+                  <div class="panel-heading">
+                    <h3 class="panel-title"><i class="fa fa-check-circle"></i> Low Risk Recommendations</h3>
+                  </div>
+                  <div class="panel-body">
+                    <ul>
+                      <li><strong>Monitoring:</strong> Continue with regular skin examinations every 12 months.</li>
+                      <li><strong>Sun Protection:</strong> Maintain sun protection practices including wearing SPF 30+ sunscreen daily.</li>
+                      <li><strong>Self-Checks:</strong> Monitor any changes in existing moles using the ABCDE method.</li>
+                      <li><strong>Nutrition:</strong> Maintain a healthy diet rich in antioxidants and omega-3 fatty acids.</li>
+                      <li><strong>Exercise:</strong> Regular physical activity for at least 150 minutes per week.</li>
+                    </ul>
+                  </div>
+                </div>')
+          } else if (risk_group == "Medium") {
+            HTML('<div class="panel panel-warning">
+                  <div class="panel-heading">
+                    <h3 class="panel-title"><i class="fa fa-exclamation-triangle"></i> Medium Risk Recommendations</h3>
+                  </div>
+                  <div class="panel-body">
+                    <ul>
+                      <li><strong>Monitoring:</strong> Increase frequency of skin examinations to every 6 months.</li>
+                      <li><strong>Imaging:</strong> Consider more comprehensive imaging such as dermoscopy during checkups.</li>
+                      <li><strong>Sun Protection:</strong> Strengthen sun protection with SPF 50+ sunscreen, reapplied every 2 hours when outdoors.</li>
+                      <li><strong>Timing:</strong> Avoid sun exposure during peak hours (10am-4pm).</li>
+                      <li><strong>Nutrition:</strong> Consider increasing intake of foods rich in selenium and vitamins D and E.</li>
+                      <li><strong>Stress Management:</strong> Implement stress reduction techniques such as mindfulness or yoga.</li>
+                    </ul>
+                  </div>
+                </div>')
+          } else if (risk_group == "High") {
+            HTML('<div class="panel panel-danger">
+                  <div class="panel-heading">
+                    <h3 class="panel-title"><i class="fa fa-exclamation-circle"></i> High Risk Recommendations</h3>
+                  </div>
+                  <div class="panel-body">
+                    <ul>
+                      <li><strong>Consultation:</strong> Schedule immediate consultation with oncologist to discuss treatment options.</li>
+                      <li><strong>Monitoring:</strong> Arrange for frequent monitoring every 3 months with comprehensive skin examinations.</li>
+                      <li><strong>Genetic Counseling:</strong> Consider genetic counseling to assess hereditary risk factors.</li>
+                      <li><strong>Sun Protection:</strong> Ensure strict sun protection protocols with physical barriers and high SPF sunscreen.</li>
+                      <li><strong>Treatment Options:</strong> Discuss specific immunotherapy and targeted therapy options based on molecular profile.</li>
+                      <li><strong>Nutrition Consultation:</strong> Consider nutritional consultation to support immune function and overall health.</li>
+                      <li><strong>Support Network:</strong> Engage with cancer support groups and mental health resources.</li>
+                    </ul>
+                  </div>
+                </div>')
+          } else {
+            HTML('<div class="panel panel-info">
+                  <div class="panel-heading">
+                    <h3 class="panel-title"><i class="fa fa-info-circle"></i> General Recommendations</h3>
+                  </div>
+                  <div class="panel-body">
+                    <p>No specific risk group could be determined. Here are general recommendations for melanoma patients:</p>
+                    <ul>
+                      <li>Consult with your healthcare provider for personalised advice.</li>
+                      <li>Practice regular sun protection and skin self-examinations.</li>
+                      <li>Maintain a healthy lifestyle with balanced nutrition and regular exercise.</li>
+                    </ul>
+                  </div>
+                </div>')
+          }
+        })
+      }, error = function(e) {
+        # Handle errors in prediction
+        showNotification(paste("Error in prediction:", e$message), type = "error")
+        
+        # Output debug info
+        output$debugOutput <- renderPrint({
+          cat("Error in prediction:", e$message, "\n\n")
+          cat("Patient matrix dimensions:", dim(patient_matrix), "\n")
+          cat("First few feature names:", head(colnames(patient_matrix)), "\n\n")
+          cat("Model features count:", length(features), "\n")
+          cat("First few model features:", head(features), "\n")
+          cat("Missing features:", setdiff(features, colnames(patient_matrix)), "\n")
+          cat("Extra features:", setdiff(colnames(patient_matrix), features), "\n")
+        })
+        
+        # Set default values so the UI doesn't break
+        output$riskScore <- renderText({ "Error" })
+        output$riskGroup <- renderUI({ HTML("<span>Unable to determine</span>") })
+        output$survivalProb <- renderText({ "Unable to calculate" })
+        
+        # Create empty plot
+        output$survivalPlot <- renderPlotly({
+          ggplot() + 
+            annotate("text", x = 0.5, y = 0.5, label = paste("Error: Unable to generate survival curve\n", e$message)) +
+            theme_void() +
+            xlim(0, 1) + ylim(0, 1)
+        })
+        
+        # Generic recommendations
+        output$recommendations <- renderUI({
+          HTML('<div class="panel panel-info">
+                <div class="panel-heading">
+                  <h3 class="panel-title"><i class="fa fa-info-circle"></i> Error in Prediction</h3>
+                </div>
+                <div class="panel-body">
+                  <p>We could not generate specific recommendations due to an error: ', e$message, '</p>
+                  <p>Here are general recommendations for melanoma patients:</p>
+                  <ul>
+                    <li>Consult with your healthcare provider for personalised advice.</li>
+                    <li>Practice regular sun protection and skin self-examinations.</li>
+                    <li>Maintain a healthy lifestyle with balanced nutrition and regular exercise.</li>
+                  </ul>
+                </div>
+              </div>')
+        })
+      })
+    })
+  })
+  
+  # Model tab visualisations
+  observe({
+    # 1. Gene Importance Plot
+    output$geneImportancePlot <- renderPlotly({
+      if (!exists("coef_df") || is.null(coef_df)) {
+        return(ggplot() + 
+                 annotate("text", x = 0.5, y = 0.5, label = "No coefficient data available") +
+                 theme_void() +
+                 xlim(0, 1) + ylim(0, 1))
+      }
+      
+      # Filter gene features (Ensembl IDs)
+      nonzero_genes <- coef_df %>%
+        filter(coefficient != 0) %>%
+        filter(str_detect(feature, "^ENSG"))
+      
+      if (nrow(nonzero_genes) == 0) {
+        return(ggplot() + 
+                 annotate("text", x = 0.5, y = 0.5, label = "No genes with non-zero coefficients found") +
+                 theme_void() +
+                 xlim(0, 1) + ylim(0, 1))
+      }
+      
+      # Get gene symbols if we can
+      if (!"plot_label" %in% colnames(nonzero_genes)) {
+        tryCatch({
+          # Remove version suffix from Ensembl IDs
+          nonzero_genes <- nonzero_genes %>%
+            mutate(feature_clean = str_replace(feature, "\\..*$", ""))
+          
+          # Connect to Ensembl database
+          ensembl <- useEnsembl(biomart = "genes", dataset = "hsapiens_gene_ensembl")
+          
+          # Extract unique cleaned Ensembl IDs
+          ensembl_ids_clean <- unique(nonzero_genes$feature_clean)
+          
+          # Query biomaRt for gene symbols
+          gene_map <- getBM(
+            attributes = c("ensembl_gene_id", "hgnc_symbol"),
+            filters = "ensembl_gene_id",
+            values = ensembl_ids_clean,
+            mart = ensembl
+          ) %>%
+            rename(ensembl_id = ensembl_gene_id, gene_symbol = hgnc_symbol)
+          
+          # Join gene symbols back
+          nonzero_genes <- nonzero_genes %>%
+            left_join(gene_map, by = c("feature_clean" = "ensembl_id"))
+          
+          # Create plot label
+          nonzero_genes <- nonzero_genes %>%
+            mutate(plot_label = ifelse(is.na(gene_symbol) | gene_symbol == "", 
+                                       feature, 
+                                       gene_symbol))
+        }, error = function(e) {
+          # If biomaRt fails, just use the feature names
+          nonzero_genes$plot_label <- nonzero_genes$feature
+        })
+      }
+      
+      # Plot top genes by absolute coefficient
+      top_genes <- nonzero_genes %>%
+        arrange(desc(abs(coefficient))) %>%
+        head(20)
+      
+      p <- ggplot(top_genes, aes(x = reorder(plot_label, coefficient), 
+                            y = coefficient, 
+                            fill = coefficient > 0,
+                            text = paste0("Coefficient: ", round(coefficient, 3))
+                            )) +
+        geom_bar(stat = "identity") +
+        scale_fill_manual(values = c("#2196F3", "#F44336"),
+                          labels = c("Protective", "Risk"),
+                          name = "Effect") +
+        coord_flip() +
+        labs(subtitle = "Based on Cox model coefficients",
+             x = "Gene",
+             y = "Coefficient Value (log hazard ratio)") +
+        theme_minimal() +
+        theme(
+          axis.text.y = element_text(size = 10),
+          plot.title = element_text(face = "bold", size = 14),
+          legend.position = "top",
+          panel.grid.minor = element_blank()
+        )
+      
+      ggplotly(p, tooltip = "text")
+    })
+    
+    # 2. Clinical Feature Importance Plot
+    output$clinicalImportancePlot <- renderPlotly({
+      if (!exists("coef_df") || is.null(coef_df)) {
+        return(ggplot() + 
+                 annotate("text", x = 0.5, y = 0.5, label = "No coefficient data available") +
+                 theme_void() +
+                 xlim(0, 1) + ylim(0, 1))
+      }
+      
+      # Filter clinical features (not ENSG IDs)
+      all_clinical <- coef_df %>%
+        filter(coefficient != 0) %>%
+        filter(!str_detect(feature, "^ENSG"))
+      
+      if (nrow(all_clinical) == 0) {
+        return(ggplot() + 
+                 annotate("text", x = 0.5, y = 0.5, label = "No clinical features with non-zero coefficients found") +
+                 theme_void() +
+                 xlim(0, 1) + ylim(0, 1))
+      }
+      
+      # Clean up feature names
+      all_clinical <- all_clinical %>%
+        mutate(feature = case_when(
+          str_starts(feature, "ajcc_pathologic_stage") ~ str_remove(feature, "ajcc_pathologic_stage"),
+          str_starts(feature, "gender") ~ str_remove(feature, "gender"),
+          feature == "age_diagnosis" ~ "Age at Diagnosis",
+          TRUE ~ feature
+        ),
+        feature = str_trim(feature))
+      
+      # Plot clinical features
+      p <- ggplot(all_clinical, aes(
+            x = reorder(feature, coefficient), 
+            y = coefficient, 
+            fill = coefficient >= 0,
+            text = paste0("Coefficient: ", round(coefficient, 3))
+          )) +
+        geom_bar(stat = "identity") + 
+        scale_fill_manual(values = c("#2196F3", "#F44336"),
+                          labels = c("Protective", "Risk"),
+                          name = "Effect") +
+        coord_flip() +
+        labs(subtitle = "Based on Cox model coefficients",
+             x = "Feature",
+             y = "Coefficient Value (log hazard ratio)") +
+        theme_minimal() +
+        theme(
+          axis.text.y = element_text(size = 10),
+          plot.title = element_text(face = "bold", size = 14),
+          legend.position = "top",
+          panel.grid.minor = element_blank()
+        )
+      
+      ggplotly(p, tooltip = "text")
+    })
+    
+    # 3. Risk Distribution Plot
+    output$riskDistributionPlot <- renderPlotly({
+      if (!exists("cox_data") || is.null(cox_data) || !"linear_risk" %in% colnames(cox_data)) {
+        return(ggplot() + 
+                 annotate("text", x = 0.5, y = 0.5, label = "No risk score data available") +
+                 theme_void() +
+                 xlim(0, 1) + ylim(0, 1))
+      }
+      
+      p <- ggplot(cox_data, aes(x = linear_risk)) +
+        geom_histogram(
+          bins = 30, fill = "#ffbd59", color = "white",
+          aes(text = paste0("Count: ", ..count.., "<br>",
+                            "Linear Risk: ", round(..x.., 2)))
+        ) +
+        labs(subtitle = "From LASSO-regularised Cox model",
+             x = "Linear Risk Score",
+             y = "Count") +
+        theme_minimal() +
+        theme(
+          plot.title = element_text(face = "bold", size = 14),
+          axis.title = element_text(size = 12),
+          panel.grid.minor = element_blank()
+        )
+      
+      ggplotly(p, tooltip = "text")
+    })
+    
+    # 4. Metrics Table
+    output$metricsTable <- renderTable({
+      if (!exists("c_index") || is.null(c_index)) {
+        return(data.frame(
+          Metric = "Concordance Index",
+          Value = "Not available"
+        ))
+      }
+      
+      data.frame(
+        Metric = "Concordance Index",
+        Value = round(c_index$c.index, 3)
+      )
+    }, align = 'lr', striped = TRUE, hover = TRUE, bordered = TRUE)
+    
+    output$pcaPlot <- renderPlotly({
+      if (!exists("query2")) {
+        return(ggplot() + 
+                 annotate("text", x = 0.5, y = 0.5, label = "Gene expression data not available") +
+                 theme_void() + xlim(0, 1) + ylim(0, 1))
+      }
+      
+      tryCatch({
+        fpkm <- assay(query2, "fpkm_uq_unstrand")
+        log_expr <- log2(fpkm + 1)
+        
+        gene_var <- apply(log_expr, 1, var)
+        top_var_genes <- names(sort(gene_var, decreasing = TRUE))[1:min(1000, length(gene_var))]
+        expr_for_pca <- log_expr[top_var_genes, ]
+        
+        pca_result <- prcomp(t(expr_for_pca), scale = TRUE, center = TRUE)
+        
+        clinical_pca <- colData(query2) %>% 
+          as.data.frame() %>%
+          dplyr::select(gender, ajcc_pathologic_stage)
+        
+        pca_data <- data.frame(
+          Sample = colnames(expr_for_pca),
+          Gender = clinical_pca$gender,
+          Stage = ifelse(is.na(clinical_pca$ajcc_pathologic_stage), "Unknown", clinical_pca$ajcc_pathologic_stage),
+          pca_result$x
+        )
+        
+        var_explained <- round(100 * pca_result$sdev^2 / sum(pca_result$sdev^2), 1)
+        
+        gender_levels <- unique(pca_data$Gender)
+        gender_colors <- "#999999"  # neutral color, symbol shows legend
+        gender_shapes <- c("male" = "circle", "female" = "square", "unknown" = "triangle-up")
+        
+        # Data for legend traces - Stage
+        stage_levels <- c("Stage 0", "Stage I", "Stage IA", "Stage IB",
+                          "Stage II", "Stage IIA", "Stage IIB", "Stage IIC",
+                          "Stage III", "Stage IIIA", "Stage IIIB", "Stage IIIC",
+                          "Stage IV", "Unknown")
+        stage_colors <- c("#e6194b", "#3cb44b", "#ffe119", "#4363d8", "#f58231", "#911eb4",
+                          "#46f0f0", "#f032e6", "#bcf60c", "#fabebe", "#008080",
+                          "#e6beff", "#9a6324", "#800000")
+        names(stage_colors) <- stage_levels
+        
+        # Determine PC axes based on selected tab
+        pc_selection <- input$pca_tab
+        pc_x <- "PC1"; pc_y <- "PC2"  # Default
+        if (pc_selection == "pc2_3") {
+          pc_x <- "PC2"; pc_y <- "PC3"
+        } else if (pc_selection == "pc3_4") {
+          pc_x <- "PC3"; pc_y <- "PC4"
+        }
+        
+        # Start plotly plot
+        p <- plot_ly()
+        
+        # Add "Gender" group header dummy trace (no markers shown)
+        p <- add_trace(p,
+                       x = NA, y = NA,
+                       type = 'scatter',
+                       mode = 'markers',
+                       marker = list(opacity = 0),
+                       name = "Gender",
+                       showlegend = TRUE,
+                       hoverinfo = 'none')
+        
+        # Add one trace per gender level (with symbol and same color)
+        for (g in gender_levels) {
+          display_name <- tools::toTitleCase(g)
+          p <- add_trace(p,
+                         data = filter(pca_data, Gender == g),
+                         name = display_name,
+                         x = ~get(pc_x),
+                         y = ~get(pc_y),
+                         type = 'scatter',
+                         mode = 'markers',
+                         marker = list(symbol = gender_shapes[g], color = gender_colors, size = 8, opacity = 0.7),
+                         name = g,
+                         showlegend = TRUE,
+                         text = ~paste("Sample:", Sample,
+                                       "<br>Stage:", Stage,
+                                       "<br>Gender:", Gender),
+                         hoverinfo = 'text')
+        }
+        
+        # Add "Stage" group header dummy trace (no markers shown)
+        p <- add_trace(p,
+                       x = NA, y = NA,
+                       type = 'scatter',
+                       mode = 'markers',
+                       marker = list(opacity = 0),
+                       name = "Stage",
+                       showlegend = TRUE,
+                       hoverinfo = 'none')
+        
+        # Add one trace per stage level (with color, fixed symbol)
+        for (s in stage_levels) {
+          if (s %in% pca_data$Stage) {
+            p <- add_trace(p,
+                           data = filter(pca_data, Stage == s),
+                           x = ~get(pc_x),
+                           y = ~get(pc_y),
+                           type = 'scatter',
+                           mode = 'markers',
+                           marker = list(color = stage_colors[s], symbol = "circle", size = 8, opacity = 0.7),
+                           name = s,
+                           showlegend = TRUE,
+                           text = ~paste("Sample:", Sample,
+                                         "<br>Stage:", Stage,
+                                         "<br>Gender:", Gender),
+                           hoverinfo = 'text')
+          }
+        }
+        
+        # Final layout
+        p <- layout(p,
+                    title = list(text = "PCA of Gene Expression<br><sub>Top 1000 most variable genes</sub>"),
+                    xaxis = list(title = paste0(pc_x, " (", var_explained[as.numeric(gsub("PC", "", pc_x))], "% variance)")),
+                    yaxis = list(title = paste0(pc_y, " (", var_explained[as.numeric(gsub("PC", "", pc_y))], "% variance)")),
+                    legend = list(title = list(text = "<b>Legend</b>")),
+                    margin = list(t = 60))
+        
+        
+      }, error = function(e) {
+        ggplot() +
+          annotate("text", x = 0.5, y = 0.5, label = paste("Error calculating PCA:", e$message)) +
+          theme_void() +
+          xlim(0, 1) + ylim(0, 1)
+      })
+    })
+    
+  # Debug output
+  output$debugOutput <- renderPrint({
+    cat("Model Features:\n")
+    print(head(model_features(), 20))
+    
+    cat("\nTop Genes:\n")
+    print(top_genes())
+    
+    if (exists("cv_fit")) {
+      cat("\nModel Information:\n")
+      cat("Lambda min:", cv_fit$lambda.min, "\n")
+      cat("Has lambda:", !is.null(cv_fit$lambda), "\n")
+      cat("Has beta matrix:", !is.null(cv_fit$glmnet.fit$beta), "\n")
+      
+      if (!is.null(cv_fit$glmnet.fit$beta)) {
+        cat("Beta matrix dimensions:", dim(cv_fit$glmnet.fit$beta), "\n")
+      }
+    } else {
+      cat("\nModel not loaded properly.")
+    }
+  })
+  
+  # Dataset Explorer outputs
+  output$genderDist <- renderTable({
+    data.frame(
+      Gender = c("Female", "Male"),
+      Count = as.integer(c(180, 293))
+    )
+  })
+  
+  output$stageDist <- renderTable({
+    data.frame(
+      Stage = c("Stage 0", "Stage I", "Stage IA", "Stage IB", "Stage II", "Stage IIA", "Stage IIB", "Stage IIC", 
+                "Stage III", "Stage IIIA", "Stage IIIB", "Stage IIIC", "Stage IV"),
+      Count = as.integer(c(1,4,3,4,6,2,10,30,14,2,20,17,10))
+    )
+  })
+  
+  output$ageStats <- renderTable({
+    values <- c(20.35, 50.25, 61.38, 60.94, 73.29, 90.06, 132)
+    
+    # Format all values with 2 decimals except the last one as integer
+    formatted_values <- c(
+      sprintf("%.2f", values[-length(values)]),
+      as.character(as.integer(values[length(values)]))
+    )
+    
+    age_stats <- data.frame(
+      Statistic = c("Min.", "1st Qu.", "Median", "Mean", "3rd Qu.", "Max.", "NA's"),
+      Value = formatted_values,
+      stringsAsFactors = FALSE
+    )
+  })
+  
+  
+  
+  output$clinicalDataTable <- renderDT({
+    if (!exists("query2")) {
+      return(NULL)
+    }
+    
+    clinical <- colData(query2) %>% 
+      as.data.frame() %>%
+      dplyr::select(gender, days_to_death, ajcc_pathologic_stage, age_at_diagnosis) %>%
+      mutate(
+        `Age (years)` = age_at_diagnosis / 365,
+        Gender = gender,
+        `Cancer Stage` = ajcc_pathologic_stage,
+        `Days to Death` = days_to_death
+      ) %>%
+      dplyr::select(`Gender`, `Age (years)`, `Cancer Stage`, `Days to Death`)
+    
+    datatable(clinical, 
+              options = list(pageLength = 10, 
+                             scrollX = TRUE,
+                             autoWidth = TRUE),
+              filter = 'top',
+              rownames = FALSE)
+  })
+  
+  output$expressionDataTable <- renderDT({
+    if (!exists("query2")) {
+      return(NULL)
+    }
+    
+    # Get expression data
+    fpkm <- assay(query2, "fpkm_uq_unstrand")
+    log_expr <- log2(fpkm + 1)
+    
+    # Get a sample of gene expression data
+    sample_expr <- log_expr[1:min(20, nrow(log_expr)), 1:min(10, ncol(log_expr))]
+    sample_expr_df <- as.data.frame(sample_expr)
+    
+    # Try to get gene symbols if possible
+    gene_ids <- rownames(sample_expr_df)
+    gene_ids_clean <- str_replace(gene_ids, "\\..*$", "")
+    
+    tryCatch({
+      ensembl <- useEnsembl(biomart = "genes", dataset = "hsapiens_gene_ensembl")
+      gene_map <- getBM(
+        attributes = c("ensembl_gene_id", "hgnc_symbol"),
+        filters = "ensembl_gene_id",
+        values = gene_ids_clean,
+        mart = ensembl
+      )
+      
+      # Create a column for gene symbols
+      gene_df <- data.frame(
+        Ensembl_ID = gene_ids,
+        Gene_Symbol = NA
+      )
+      
+      for(i in 1:nrow(gene_df)) {
+        clean_id <- str_replace(gene_df$Ensembl_ID[i], "\\..*$", "")
+        matching_row <- which(gene_map$ensembl_gene_id == clean_id)
+        
+        if(length(matching_row) > 0 && !is.na(gene_map$hgnc_symbol[matching_row[1]]) && 
+           gene_map$hgnc_symbol[matching_row[1]] != "") {
+          gene_df$Gene_Symbol[i] <- gene_map$hgnc_symbol[matching_row[1]]
+        } else {
+          gene_df$Gene_Symbol[i] <- gene_df$Ensembl_ID[i]
+        }
+      }
+      
+      rownames(sample_expr_df) <- gene_df$Gene_Symbol
+    }, error = function(e) {
+      # Keep original rownames if biomaRt fails
+      warning("Could not retrieve gene symbols:", e$message)
+    })
+    
+    datatable(sample_expr_df, 
+              options = list(pageLength = 10, 
+                             scrollX = TRUE,
+                             autoWidth = TRUE),
+              caption = "Sample of log2(FPKM+1) gene expression values",
+              rownames = TRUE)
+    })
+  })
+}
+
+# Run the application
+shinyApp(ui = ui, server = server)
+
+```
+

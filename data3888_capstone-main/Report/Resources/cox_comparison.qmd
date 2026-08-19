@@ -1,0 +1,341 @@
+---
+title: "Cox Models Recreation"
+format:
+  html:
+    code-tools: true
+    code-fold: true
+    fig_caption: yes
+    number_sections: yes
+    embed-resources: true
+    theme: flatly
+    toc: true
+    toc_depth: 4
+    toc_float: true
+execute:
+  echo: true
+  tidy: true
+---
+
+# Loading Libraries and Data Preparation
+
+```{r warning=FALSE, message=FALSE}
+library(TCGAbiolinks)
+library(SummarizedExperiment)
+library(biomaRt)
+library(dplyr)
+library(stringr)
+library(ggplot2)
+library(limma)
+library(survival)
+library(survminer)
+library(sva)
+library(reshape2)
+library(caret)
+library(glmnet)
+library(tibble)
+library(survcomp)
+library(mice)
+library(pROC)
+
+# Load your data
+data <- load("SKCM.rda")
+clinical_followup <- read.csv("clinical_followup.csv")
+
+# Extract and prepare clinical data
+clinical <- colData(query2) %>% 
+  as.data.frame() %>%
+  dplyr::select(gender, vital_status, days_to_death, 
+               ajcc_pathologic_stage, age_at_diagnosis)
+
+# Create proper survival object
+clinical <- clinical %>%
+  mutate(
+    survival_time = ifelse(vital_status == "Alive", NA, days_to_death / 365),
+    event = ifelse(vital_status == "Dead", 1, 0),
+    age_diagnosis = age_at_diagnosis / 365
+  ) %>%
+  mutate(
+    age_diagnosis = ifelse(is.na(age_diagnosis), median(age_diagnosis, na.rm = TRUE), age_diagnosis),
+    ajcc_pathologic_stage = ifelse(is.na(ajcc_pathologic_stage), "Unknown", ajcc_pathologic_stage)
+  )
+
+clinical <- clinical %>%
+  mutate(patient_barcode = str_sub(rownames(clinical), 1, 12)) %>%
+  mutate(full_barcode = rownames(clinical))
+
+# Add follow-up data
+followup_latest <- clinical_followup %>%
+  group_by(bcr_patient_barcode) %>%
+  filter(!is.na(days_to_last_followup)) %>%
+  slice_max(order_by = days_to_last_followup, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  dplyr::select(bcr_patient_barcode, days_to_last_followup)
+
+clinical <- clinical %>%
+  left_join(followup_latest, by = c("patient_barcode" = "bcr_patient_barcode")) %>%
+  column_to_rownames("full_barcode") %>%
+  mutate(
+    days_to_death = ifelse(vital_status == "Alive", days_to_last_followup, days_to_death),
+    survival_time = ifelse(vital_status == "Alive", days_to_last_followup / 365, survival_time)
+  ) %>%
+  dplyr::select(-patient_barcode, -days_to_last_followup, -age_at_diagnosis, -vital_status) %>%
+  filter(!is.na(survival_time) & survival_time > 0)
+
+# Prepare gene expression data
+fpkm <- assay(query2, "fpkm_uq_unstrand")
+log_expr <- log2(fpkm + 1)
+
+# Batch correction
+ids <- as.character(colData(query2)$barcode)
+batch <- sapply(strsplit(ids, "-"), function(x) {
+  if (length(x) >= 6) return(x[6]) else return(NA)
+})
+
+gene_var <- apply(log_expr, 1, var)
+log_expr_filtered <- log_expr[gene_var > 0, ]
+
+modcombat <- model.matrix(~1, data = data.frame(batch = batch))
+combat_expr <- ComBat(dat = as.matrix(log_expr_filtered),
+                      batch = batch,
+                      mod = modcombat,
+                      par.prior = TRUE,
+                      prior.plots = FALSE)
+
+# Prepare final clinical data
+clinical$gender <- as.factor(clinical$gender)
+clinical$ajcc_pathologic_stage <- as.factor(clinical$ajcc_pathologic_stage)
+```
+
+# Model 1: Clinical-Only Model (MICE Imputation)
+
+```{r warning=FALSE}
+set.seed(123)
+
+# Prepare clinical data for MICE
+clinical_mice <- clinical %>%
+  mutate(
+    stage_simplified = factor(
+      case_when(
+        ajcc_pathologic_stage %in% c("Stage I", "Stage IA", "Stage IB", "Stage II", "Stage IIA", "Stage IIB", "Stage IIC") ~ "Early",
+        ajcc_pathologic_stage %in% c("Stage III", "Stage IIIA", "Stage IIIB", "Stage IIIC", "Stage IV", "Unknown") ~ "Late",
+        TRUE ~ NA_character_
+      ),
+      levels = c("Early", "Late")
+    ),
+    event = as.factor(event)
+  ) %>%
+  filter(!is.na(survival_time) & survival_time > 0 & !is.na(event))
+
+# MICE imputation
+imp <- mice(
+  clinical_mice %>%
+    dplyr::select(gender, stage_simplified, age_diagnosis, survival_time, event),
+  m = 5,
+  method = c("logreg", "logreg", "pmm", "pmm", "logreg"),
+  seed = 123,
+  printFlag = FALSE
+)
+
+# Fit models across imputations
+clinical_models <- list()
+clinical_c_indices <- numeric(5)
+clinical_aucs <- numeric(5)
+clinical_slopes <- numeric(5)
+
+for (i in 1:5) {
+  clin_imp_i <- complete(imp, i)
+  clin_imp_i$event <- as.numeric(clin_imp_i$event) - 1
+  
+  # Prepare data for glmnet
+  x_clin <- model.matrix(~ gender + stage_simplified + age_diagnosis - 1, data = clin_imp_i)
+  y_clin <- Surv(clin_imp_i$survival_time, clin_imp_i$event)
+  
+  # Fit model
+  cv_fit_clin <- cv.glmnet(x_clin, y_clin, family = "cox", alpha = 1, nfolds = 5)
+  clinical_models[[i]] <- cv_fit_clin
+  
+  # Calculate metrics
+  lp_clin <- predict(cv_fit_clin, newx = x_clin, s = "lambda.min", type = "link")
+  c_index_clin <- concordance.index(x = lp_clin, surv.time = clin_imp_i$survival_time, 
+                                   surv.event = clin_imp_i$event, method = "noether")
+  clinical_c_indices[i] <- c_index_clin$c.index
+  
+  # Calculate AUC at 1 year
+  # Create binary outcome for 1-year survival
+  surv_1yr <- ifelse(clin_imp_i$survival_time > 1 | (clin_imp_i$survival_time <= 1 & clin_imp_i$event == 0), 1, 0)
+  if(length(unique(surv_1yr)) > 1) {
+    roc_obj <- roc(surv_1yr, as.numeric(lp_clin), quiet = TRUE)
+    clinical_aucs[i] <- as.numeric(roc_obj$auc)
+  } else {
+    clinical_aucs[i] <- NA
+  }
+  
+  # Calibration slope (simplified)
+  cal_model <- glm(clin_imp_i$event ~ lp_clin, family = binomial)
+  clinical_slopes[i] <- coef(cal_model)[2]
+}
+
+# Average results
+clinical_results <- list(
+  c_index = mean(clinical_c_indices, na.rm = TRUE),
+  se_c_index = sd(clinical_c_indices, na.rm = TRUE),
+  n_genes = 0,
+  auc_1yr = mean(clinical_aucs, na.rm = TRUE),
+  cal_slope = mean(clinical_slopes, na.rm = TRUE)
+)
+
+print("Clinical-Only Model Results:")
+print(clinical_results)
+```
+
+# Model 2: Filtered Genes Model
+
+```{r warning=FALSE}
+set.seed(123)
+
+# Gene selection using LASSO
+common_samples <- intersect(rownames(clinical), colnames(combat_expr))
+X_all <- t(combat_expr[, common_samples])
+X_all <- X_all[, apply(X_all, 2, sd, na.rm = TRUE) > 1e-5]
+
+clinical_subset <- clinical[common_samples, ]
+y_all <- Surv(clinical_subset$survival_time, clinical_subset$event)
+
+# Initial gene selection
+cv_fit_genes <- cv.glmnet(X_all, y_all, family = "cox", alpha = 1)
+lasso_coef <- coef(cv_fit_genes, s = "lambda.min")
+selected_genes <- rownames(lasso_coef)[as.vector(lasso_coef) != 0]
+
+print(paste("Number of selected genes:", length(selected_genes)))
+
+# Prepare data with selected genes and clinical variables
+selected_expr <- combat_expr[selected_genes, , drop = FALSE]
+selected_expr_t <- t(selected_expr)
+
+common_patients <- intersect(rownames(clinical), rownames(selected_expr_t))
+clinical_gene_subset <- clinical[common_patients, ]
+expr_gene_subset <- selected_expr_t[common_patients, , drop = FALSE]
+
+# Combine clinical and gene data
+cox_data_filtered <- cbind(clinical_gene_subset, expr_gene_subset) %>%
+  dplyr::select(-days_to_death)
+
+# Prepare design matrix
+gender_dummies <- model.matrix(~ gender - 1, data = cox_data_filtered)
+stage_dummies <- model.matrix(~ ajcc_pathologic_stage - 1, data = cox_data_filtered)
+
+x_filtered <- cbind(
+  cox_data_filtered[, !colnames(cox_data_filtered) %in% c("gender", "ajcc_pathologic_stage", "survival_time", "event", "age_diagnosis")],
+  cox_data_filtered$age_diagnosis,
+  gender_dummies,
+  stage_dummies
+)
+x_filtered <- as.matrix(x_filtered)
+
+y_filtered <- Surv(cox_data_filtered$survival_time, cox_data_filtered$event)
+
+# Fit filtered genes model
+cv_fit_filtered <- cv.glmnet(x_filtered, y_filtered, family = "cox", alpha = 1)
+
+# Calculate metrics
+lp_filtered <- predict(cv_fit_filtered, newx = x_filtered, s = "lambda.min", type = "link")
+c_index_filtered <- concordance.index(x = lp_filtered, surv.time = cox_data_filtered$survival_time, 
+                                     surv.event = cox_data_filtered$event, method = "noether")
+
+# AUC at 1 year
+surv_1yr_filtered <- ifelse(cox_data_filtered$survival_time > 1 | 
+                           (cox_data_filtered$survival_time <= 1 & cox_data_filtered$event == 0), 1, 0)
+roc_filtered <- roc(surv_1yr_filtered, as.numeric(lp_filtered), quiet = TRUE)
+
+# Calibration slope
+cal_model_filtered <- glm(cox_data_filtered$event ~ lp_filtered, family = binomial)
+
+filtered_results <- list(
+  c_index = c_index_filtered$c.index,
+  se_c_index = c_index_filtered$se,
+  n_genes = length(selected_genes),
+  auc_1yr = as.numeric(roc_filtered$auc),
+  cal_slope = coef(cal_model_filtered)[2]
+)
+
+print("Filtered Genes Model Results:")
+print(filtered_results)
+```
+
+# Model 3: All Features Model
+
+```{r warning=FALSE}
+set.seed(123)
+
+# Use all genes (after variance filtering)
+common_samples_all <- intersect(rownames(clinical), colnames(combat_expr))
+X_all_features <- t(combat_expr[, common_samples_all])
+X_all_features <- X_all_features[, apply(X_all_features, 2, sd, na.rm = TRUE) > 1e-5]
+
+clinical_all_subset <- clinical[common_samples_all, ]
+
+# Combine with clinical variables
+gender_dummies_all <- model.matrix(~ gender - 1, data = clinical_all_subset)
+stage_dummies_all <- model.matrix(~ ajcc_pathologic_stage - 1, data = clinical_all_subset)
+
+x_all_features <- cbind(
+  X_all_features,
+  clinical_all_subset$age_diagnosis,
+  gender_dummies_all,
+  stage_dummies_all
+)
+x_all_features <- as.matrix(x_all_features)
+
+y_all_features <- Surv(clinical_all_subset$survival_time, clinical_all_subset$event)
+
+# Fit all features model
+cv_fit_all <- cv.glmnet(x_all_features, y_all_features, family = "cox", alpha = 1)
+
+# Calculate metrics
+lp_all <- predict(cv_fit_all, newx = x_all_features, s = "lambda.min", type = "link")
+c_index_all <- concordance.index(x = lp_all, surv.time = clinical_all_subset$survival_time, 
+                                surv.event = clinical_all_subset$event, method = "noether")
+
+# Count selected features
+coef_all <- coef(cv_fit_all, s = "lambda.min")
+n_selected_all <- sum(as.vector(coef_all) != 0)
+
+# AUC at 1 year
+surv_1yr_all <- ifelse(clinical_all_subset$survival_time > 1 | 
+                      (clinical_all_subset$survival_time <= 1 & clinical_all_subset$event == 0), 1, 0)
+roc_all <- roc(surv_1yr_all, as.numeric(lp_all), quiet = TRUE)
+
+# Calibration slope
+cal_model_all <- glm(clinical_all_subset$event ~ lp_all, family = binomial)
+
+all_features_results <- list(
+  c_index = c_index_all$c.index,
+  se_c_index = c_index_all$se,
+  n_genes = n_selected_all,
+  auc_1yr = as.numeric(roc_all$auc),
+  cal_slope = coef(cal_model_all)[2]
+)
+
+print("All Features Model Results:")
+print(all_features_results)
+```
+
+# Save Models
+
+```{r}
+# Save all models and results
+save(
+  clinical_models,
+  clinical_results,
+  cv_fit_filtered,
+  filtered_results,
+  cv_fit_all,
+  all_features_results,
+  selected_genes,
+  cox_data_filtered,
+  clinical,
+  combat_expr,
+  file = "cox_models_comparison.RData"
+)
+
+```

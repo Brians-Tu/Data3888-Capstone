@@ -1,0 +1,237 @@
+/*-- scss:defaults --*/
+// quarto-scss-analysis-annotation { "origin": "flatly (builtin theme)" }
+
+$theme: "flatly" !default;
+
+//
+// Color system
+//
+
+$white:    #fff !default;
+$gray-100: #f8f9fa !default;
+$gray-200: #ecf0f1 !default;
+$gray-300: #dee2e6 !default;
+$gray-400: #ced4da !default;
+$gray-500: #b4bcc2 !default;
+$gray-600: #95a5a6 !default;
+$gray-700: #7b8a8b !default;
+$gray-800: #343a40 !default;
+$gray-900: #212529 !default;
+$black:    #000 !default;
+
+$blue:    #2c3e50 !default;
+$indigo:  #6610f2 !default;
+$purple:  #6f42c1 !default;
+$pink:    #e83e8c !default;
+$red:     #e74c3c !default;
+$orange:  #fd7e14 !default;
+$yellow:  #f39c12 !default;
+$green:   #18bc9c !default;
+$teal:    #20c997 !default;
+$cyan:    #3498db !default;
+$peach:   #ff9b16 !default;
+$darkorange: #ff7621 !default;
+$greyorange: #f8d6c0 !default;
+
+$primary:       $peach !default;
+$secondary:     $greyorange !default;
+$success:       $green !default;
+$info:          $cyan !default;
+$warning:       $yellow !default;
+$danger:        $red !default;
+$light:         $greyorange !default;
+$dark:          $greyorange !default;
+$bg:            #fff6e8 !default;
+
+$min-contrast-ratio:   2.05 !default;
+
+$body-bg:  $bg !default;
+
+code {
+    color: $darkorange !important; 
+}
+
+
+.custom-heading h2 {
+  border-bottom: 1.5px solid $greyorange; 
+  padding-bottom: 0.3em;
+}
+
+nav#TOC a.nav-link {
+  border-left: 1.5px solid $greyorange;            
+}
+
+nav#TOC a.nav-link.active {
+  border-left-color: $peach;           /* Your desired active border color */
+}
+
+// Links
+
+$link-color:                $peach !default;
+
+// Fonts
+
+// stylelint-disable-next-line value-keyword-case
+$font-family-sans-serif:      Lato, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol" !default;
+$h1-font-size:                2rem !default;
+$h2-font-size:                1.5rem !default;
+$h3-font-size:                1rem !default;
+
+// Tables
+
+$table-bg-scale:              0% !default;
+
+// Dropdowns
+
+$dropdown-link-color:               $peach !default;
+$dropdown-link-hover-color:         $bg !default;
+$dropdown-link-hover-bg:            $primary !default;
+
+// Navs
+
+$nav-link-padding-y:                .5rem !default;
+$nav-link-padding-x:                2rem !default;
+$nav-link-disabled-color:           $greyorange !default;
+$nav-tabs-border-color:             $greyorange !default;
+
+// Navbar
+
+$navbar-padding-y:                  1rem !default;
+$navbar-light-bg:                   $primary !default;
+$navbar-light-color:                $bg !default;
+$navbar-light-hover-color:          darken($peach, 10%) !default;
+$navbar-light-active-color:         darken($peach, 10%) !default;
+$navbar-light-brand-color:          $bg !default;
+$navbar-light-brand-hover-color:    $navbar-light-brand-color !default;
+
+
+$navbar-dark-color:                 $bg !default;
+$navbar-dark-hover-color:           $peach !default;
+$navbar-dark-active-color:          $peach !default;
+
+$navbar-dark-brand-color:                 $bg !default;
+$navbar-dark-brand-hover-color:           $navbar-dark-brand-color !default;
+
+// Pagination
+
+$pagination-color:                  $bg !default;
+$pagination-bg:                     $peach !default;
+$pagination-border-width:           0 !default;
+$pagination-border-color:           transparent !default;
+$pagination-hover-color:            $bg !default;
+$pagination-hover-bg:               darken($peach, 15%) !default;
+$pagination-hover-border-color:     transparent !default;
+$pagination-active-bg:              $pagination-hover-bg !default;
+$pagination-active-border-color:    transparent !default;
+$pagination-disabled-color:         $greyorange !default;
+$pagination-disabled-bg:            lighten($peach, 15%) !default;
+$pagination-disabled-border-color:  transparent !default;
+
+// List group
+
+$list-group-hover-bg:               $greyorange !default;
+$list-group-disabled-bg:            $greyorange !default;
+
+// Breadcrumbs
+
+$breadcrumb-padding-y:              .375rem !default;
+$breadcrumb-padding-x:              .75rem !default;
+$breadcrumb-border-radius:          .25rem !default;
+
+// Close
+
+$btn-close-color:            $bg !default;
+$btn-close-opacity:          .4 !default;
+$btn-close-hover-opacity:    1 !default;
+
+
+
+/*-- scss:rules --*/
+
+
+// Variables
+
+$web-font-path: "https://fonts.googleapis.com/css2?family=Lato:ital,wght@0,400;0,700;1,400&display=swap" !default;
+@if $web-font-path {
+  @import url($web-font-path);
+}
+
+// Navbar
+
+.bg-primary {
+  .navbar-nav .show > .nav-link,
+  .navbar-nav .nav-link.active,
+  .navbar-nav .nav-link:hover,
+  .navbar-nav .nav-link:focus {
+    color: $success !important;
+  }
+}
+
+// Navs
+
+.nav-tabs {
+  .nav-link.active,
+  .nav-link.active:focus,
+  .nav-link.active:hover,
+  .nav-item.open .nav-link,
+  .nav-item.open .nav-link:focus,
+  .nav-item.open .nav-link:hover {
+    color: $primary;
+  }
+}
+
+.pagination {
+  a:hover {
+    text-decoration: none;
+  }
+}
+
+// Indicators
+
+.badge {
+  &.bg-light {
+    color: $dark;
+  }
+}
+
+.alert {
+  color: $bg;
+  border: none;
+
+  a,
+  .alert-link {
+    color: $bg;
+    text-decoration: underline;
+  }
+
+  @each $color, $value in $theme-colors {
+    &-#{$color} {
+      @if $enable-gradients {
+        background: $value linear-gradient(180deg, mix($body-bg, $value, 15%), $value) repeat-x;
+      } @else {
+        background-color: $value;
+      }
+    }
+  }
+
+  &-light {
+    &,
+    a,
+    .alert-link {
+      color: $body-color;
+    }
+  }
+}
+
+// Containers
+
+.modal,
+.toast,
+.offcanvas {
+  .btn-close {
+    background-image: escape-svg(url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='#{$black}'><path d='M.293.293a1 1 0 0 1 1.414 0L8 6.586 14.293.293a1 1 0 1 1 1.414 1.414L9.414 8l6.293 6.293a1 1 0 0 1-1.414 1.414L8 9.414l-6.293 6.293a1 1 0 0 1-1.414-1.414L6.586 8 .293 1.707a1 1 0 0 1 0-1.414z'/></svg>"));
+  }
+}
+
+
+// quarto-scss-analysis-annotation { "origin": null }
